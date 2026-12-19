@@ -25,8 +25,8 @@ try:
 except Exception:
     TZ = None
 
-VERSIONE = "7.0"
-NOVITA = "Aggiornamento con un tocco dal pulsante 🔄 Aggiorna"
+VERSIONE = "7.1"
+NOVITA = "Corretta la visualizzazione delle percentuali in /costi"
 REPO_RAW = "https://raw.githubusercontent.com/ReTucano/trading-alert-bot/main"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -1374,10 +1374,10 @@ def comando(testo, cfg, st, pf_all):
     elif cmd == "/costi":
         c = cfg["costi"]
         send("💸 <b>Costi simulati</b> (stile eToro, conto in EUR)\n" + pre([
-            f"Cambio EUR↔USD   {fmt(c['cambio_pct'])}%",
-            f"Azioni           {fmt(c['comm_azioni_usd'])} $ a operazione",
-            f"Crypto           {fmt(c['crypto_pct'])}% acquisto e vendita",
-            f"Materie prime    {fmt(c['materie_pct'])}% spread (CFD)"]) +
+            f"Cambio EUR↔USD   {fmt(c['cambio_pct'], 2)}%",
+            f"Azioni           {fmt(c['comm_azioni_usd'], 2)} $ a operazione",
+            f"Crypto           {fmt(c['crypto_pct'], 2)}% acquisto e vendita",
+            f"Materie prime    {fmt(c['materie_pct'], 2)}% spread (CFD)"]) +
              "\n<i>Commissioni overnight dei CFD non incluse.</i>")
     elif cmd == "/lista":
         righe = []
