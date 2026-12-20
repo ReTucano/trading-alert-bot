@@ -25,8 +25,8 @@ try:
 except Exception:
     TZ = None
 
-VERSIONE = "7.1"
-NOVITA = "Corretta la visualizzazione delle percentuali in /costi"
+VERSIONE = "7.2"
+NOVITA = "Scheda titolo: nota più chiara sui pulsanti di acquisto (soldi finti)"
 REPO_RAW = "https://raw.githubusercontent.com/ReTucano/trading-alert-bot/main"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -669,7 +669,7 @@ def scheda(sym, cfg, st, pf_all):
             sig.append(f"• {s['nome']}: in posizione")
     if sig:
         testo += "\n🤖 " + "\n".join(sig)
-    testo += f"\n<i>Agg. {now().strftime('%H:%M')} · simulazione, non consiglio</i>"
+    testo += f"\n<i>Agg. {now().strftime('%H:%M')} · i pulsanti 🟢 comprano con soldi finti</i>"
     return testo, tastiera_simbolo(sym, pf_all)
 
 
