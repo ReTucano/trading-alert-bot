@@ -27,8 +27,8 @@ try:
 except Exception:
     TZ = None
 
-VERSIONE = "8.0"
-NOVITA = "Segnali Forex con obiettivo 5% e ordini da confermare: niente più doppi acquisti"
+VERSIONE = "8.1"
+NOVITA = "Tolti gli avvisi ipercomprato/ipervenduto: ricevi solo messaggi che ti dicono cosa puoi fare"
 REPO_RAW = "https://raw.githubusercontent.com/ReTucano/trading-alert-bot/main"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -55,7 +55,7 @@ DEFAULT_CONFIG = {
     "intervallo_azioni_minuti": 5,
     "ora_riepilogo": "21:00",
     "variazione_pct": {"crypto": 3.0, "azione": 2.0},
-    "rsi": {"attivo": True, "periodo": 14, "basso": 30, "alto": 70},
+    "rsi": {"attivo": False, "periodo": 14, "basso": 30, "alto": 70},
     "cooldown_minuti": 60,
     # costi stile eToro (Italia, conto in EUR) - modificabili
     "costi": {"cambio_pct": 0.75, "comm_azioni_usd": 1.0, "crypto_pct": 1.0, "materie_pct": 0.15},
@@ -81,7 +81,7 @@ DEFAULT_CONFIG = {
 # Strategie automatiche: ognuna ha il suo portafoglio finto da confrontare col tuo
 STRATEGIE = {
     "rsi": {"nome": "Rimbalzo RSI", "stop": 5.0, "target": 10.0, "trailing": None,
-            "regola": "Compra quando l'RSI 1h risale sopra 30 (uscita da ipervenduto). Stop -5%, target +10%."},
+            "regola": "Compra quando l'RSI 1h risale sopra 30 (il prezzo era sceso troppo in fretta e riparte). Stop -5%, target +10%."},
     "trend": {"nome": "Trend EMA", "stop": 7.0, "target": None, "trailing": 10.0,
               "regola": "Compra quando la media EMA20 giornaliera supera la SMA50. Vende quando torna sotto, "
                         "o con stop -7% / trailing stop 10%."},
@@ -646,7 +646,7 @@ def scheda(sym, cfg, st, pf_all):
          f"Oggi        {freccia(d['var_giorno']):>12}",
          f"Ultima ora  {freccia(d['var_1h']):>12}"]
     if d["rsi"] is not None:
-        z = "ipervenduto" if d["rsi"] <= 30 else "ipercomprato" if d["rsi"] >= 70 else "neutro"
+        z = "sceso in fretta" if d["rsi"] <= 30 else "salito in fretta" if d["rsi"] >= 70 else "normale"
         r.append(f"RSI 1h      {d['rsi']:>12.0f}  {z}")
     if d["ema20"] and d["sma50"]:
         trend = "rialzo ↑" if d["ema20"] > d["sma50"] else "ribasso ↓"
@@ -1042,8 +1042,8 @@ def controlla(cfg, st, pf_all):
             zona = "basso" if d["rsi"] <= r["basso"] else "alto" if d["rsi"] >= r["alto"] else "neutro"
             prec = s.get("zona_rsi")
             if zona != "neutro" and prec is not None and zona != prec:
-                testo = "ipervenduto 🔻" if zona == "basso" else "ipercomprato 🔺"
-                send(f"📊 <b>{sym}</b> in {testo}\n" + pre([f"RSI 1h {d['rsi']:>10.0f}", f"Prezzo {fmt(p):>10} {v}"]),
+                testo = "è sceso molto in fretta 🔻" if zona == "basso" else "è salito molto in fretta 🔺"
+                send(f"📊 <b>{sym}</b> {testo}\nSolo informazione: non è un segnale.\n" + pre([f"RSI 1h {d['rsi']:>10.0f}", f"Prezzo {fmt(p):>10} {v}"]),
                      _kb([[("🔍 Scheda", f"x|{sym}")]]))
             s["zona_rsi"] = zona
 
@@ -2487,6 +2487,8 @@ def main():
     if not TOKEN or not CHAT_ID:
         raise SystemExit("Manca TELEGRAM_TOKEN o CHAT_ID in ~/.bot_env")
     cfg = load_json(CONFIG_FILE, DEFAULT_CONFIG)
+    if not cfg.get("migrato_81"):  # avvisi RSI spenti una volta sola: si riaccendono con /rsi on
+        cfg["rsi"]["attivo"], cfg["migrato_81"] = False, True
     save_json(CONFIG_FILE, cfg)
     st = load_json(STATE_FILE, {})
     pf_all = load_pf(cfg)
