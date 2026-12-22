@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ReTucano Alert Bot v6 - alert + simulatore di trading (soldi finti) su Telegram.
+"""ReTucano Alert Bot - alert + simulatore di trading (soldi finti) su Telegram.
 
 Fonti dati (gratuite, senza chiavi):
   - crypto e cambio EUR/USD: Binance public market data
@@ -11,7 +11,9 @@ Tutto il trading è SIMULATO: il bot non compra e non vende nulla di reale.
 import json
 import logging
 import os
+import queue
 import re
+import threading
 import time
 from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
@@ -25,8 +27,8 @@ try:
 except Exception:
     TZ = None
 
-VERSIONE = "7.2"
-NOVITA = "Scheda titolo: nota più chiara sui pulsanti di acquisto (soldi finti)"
+VERSIONE = "8.0"
+NOVITA = "Segnali Forex con obiettivo 5% e ordini da confermare: niente più doppi acquisti"
 REPO_RAW = "https://raw.githubusercontent.com/ReTucano/trading-alert-bot/main"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -61,6 +63,11 @@ DEFAULT_CONFIG = {
                    "importo_strategie": 100.0, "notifica_segnali": True},
     # day trading: chiude tutte le posizioni a fine giornata (orari italiani)
     "giornaliero": {"attivo": True, "milano": "17:25", "usa": "21:50", "crypto": "21:50"},
+    # Forex simulato: conto separato. notte_pct è una stima del costo overnight
+    "forex": {"attivo": True, "capitale": 700.0, "obiettivo_pct": 5.0, "giorni": 30, "leva": 30,
+              "coppie": ["EURUSD", "GBPUSD", "USDJPY", "USDCAD", "AUDUSD", "EURJPY"], "importi": [50, 100, 200],
+              "importo_auto": 100.0, "avvisi": ["brk"], "chiusura_sera": False, "notte_pct": 0.008,
+              "intervallo_minuti": 2},
     "lista": {
         "BTC": {"tipo": "crypto", "sopra": None, "sotto": None},
         "ETH": {"tipo": "crypto", "sopra": None, "sotto": None},
@@ -82,10 +89,10 @@ STRATEGIE = {
 NOMI_PF = {"man": "Manuale (tu)", "rsi": "Strategia " + STRATEGIE["rsi"]["nome"],
            "trend": "Strategia " + STRATEGIE["trend"]["nome"]}
 
-MENU = {"keyboard": [["💰 Prezzi", "💼 Portafoglio"], ["📈 Grafico", "📊 Report"],
+MENU = {"keyboard": [["💱 Forex"], ["💰 Prezzi", "💼 Portafoglio"], ["📈 Grafico", "📊 Report"],
                      ["📢 Strategie", "⚙️ Stato", "❓ Aiuto"]],
         "resize_keyboard": True, "is_persistent": True}
-MENU_TESTI = {"💰 Prezzi": "/prezzi", "💼 Portafoglio": "/portafoglio", "📈 Grafico": "/grafico",
+MENU_TESTI = {"💱 Forex": "/forex", "💰 Prezzi": "/prezzi", "💼 Portafoglio": "/portafoglio", "📈 Grafico": "/grafico",
               "📊 Report": "/report", "📢 Strategie": "/strategie", "⚙️ Stato": "/stato", "❓ Aiuto": "/aiuto"}
 
 
@@ -199,9 +206,13 @@ def edit(mid, text, kb=None):
             send(text, kb)
     except Exception as e:
         log.warning("edit fallito: %s", e)
+        send(text, kb)
 
 
 def answer_cb(cb_id, testo=""):
+    if cb_id in _CB_RISPOSTI:
+        _CB_RISPOSTI.discard(cb_id)
+        return
     try:
         requests.post(f"{TG}/answerCallbackQuery", timeout=10,
                       data={"callback_query_id": cb_id, "text": testo[:190]})
@@ -954,7 +965,7 @@ def strategie(sym, d, s, cfg, pf_all, agisci=True, st=None):
                 if sim["notifica_segnali"]:
                     send(f"📢 <b>SEGNALE ACQUISTO · {sym}</b>\n🤖 {strat['nome']}: {motivo}\n" +
                          pre([f"Prezzo {fmt(d['prezzo']):>12} {d['valuta']}"]) +
-                         f"\nLa strategia ha comprato {fmt_eur(importo)} (simulato).\nVuoi seguirla col tuo portafoglio?",
+                         f"\nLa strategia ha comprato {fmt_eur(importo)} (simulato).\nSe vuoi seguirla col tuo portafoglio:",
                          _kb([[("🟢 Compra 100 €", f"b|{sym}|100"), ("🔍 Scheda", f"x|{sym}")]]))
             elif azione == "vendi" and sym in pf["pos"]:
                 _chiudi_auto(pf_all, k, sym, d, cfg, "segnale")
@@ -977,6 +988,9 @@ def controlla(cfg, st, pf_all):
             log.warning("TradingView: %s", e)
     cache = {}
     for sym, info in list(cfg["lista"].items()):
+        elabora_coda(cfg, st, pf_all)  # i tuoi tocchi hanno la precedenza sui prezzi
+        if sym not in cfg["lista"]:
+            continue
         s = st.setdefault("simboli", {}).setdefault(sym, {})
         if info["tipo"] == "azione" and not fai_azioni:
             continue
@@ -1144,6 +1158,10 @@ def riepilogo(cfg, pf_all):
             pass
     tot = valore_pf(pf, cache)
     testo += f"\n\n💼 Il tuo portafoglio: <b>{fmt_eur(tot)}</b> ({freccia((tot - pf['iniziale']) / pf['iniziale'] * 100)})"
+    a = pf_all.get("fx", {}).get("man")
+    if a:
+        tot = fx_totale(a, fx_prezzi(list(a["pos"])) if a["pos"] else {})
+        testo += f"\n💱 Conto Forex: <b>{fmt_eur(tot)}</b> ({freccia((tot / a['iniziale'] - 1) * 100)})"
     return testo
 
 
@@ -1229,11 +1247,792 @@ def ripristina():
     os._exit(0)
 
 
+# ================================================================= ordini: conferma usa e getta
+CODA = queue.Queue()      # aggiornamenti Telegram da elaborare
+_ORDINI_PRESI = set()     # ordini già confermati: un secondo tocco non fa nulla
+_CB_RISPOSTI = set()
+ORDINE_VALIDO = 300       # secondi per confermare
+
+
+def ack_subito(u):
+    """Gira nel thread di ricezione: risponde al tocco anche se il bot sta scaricando i prezzi.
+    Ritorna False se il tocco è un doppione da scartare."""
+    cq = u.get("callback_query")
+    if not cq or str(cq.get("message", {}).get("chat", {}).get("id")) != CHAT_ID:
+        return True
+    parti = cq.get("data", "").split("|")
+    if parti[0] == "ok":
+        oid = parti[1]
+        if oid in _ORDINI_PRESI:
+            answer_cb(cq["id"], f"Ordine #{oid} già ricevuto: non lo ripeto")
+            return False
+        _ORDINI_PRESI.add(oid)
+        answer_cb(cq["id"], f"Ordine #{oid} ricevuto")
+        edit(cq["message"]["message_id"], f"⏳ <b>ORDINE #{oid} RICEVUTO</b>\nLo sto eseguendo, non serve ripremere.")
+        _CB_RISPOSTI.add(cq["id"])
+    elif parti[0] in ("b", "s", "fs", "fc"):
+        answer_cb(cq["id"], "Ricevuto, preparo l'ordine…")
+        _CB_RISPOSTI.add(cq["id"])
+    return True
+
+
+def ricevitore(offset):
+    while True:
+        try:
+            for u in get_updates(offset):
+                offset = u["update_id"] + 1
+                if ack_subito(u):
+                    CODA.put(u)
+        except Exception as e:
+            log.warning("getUpdates: %s", e)
+            time.sleep(5)
+
+
+def mostra(mid, testo, kb=None):
+    """Modifica il messaggio premuto, oppure ne manda uno nuovo se l'ordine arriva da un comando."""
+    if mid:
+        edit(mid, testo, kb)
+    else:
+        send(testo, kb or {"inline_keyboard": []})
+
+
+def chiedi_ordine(st, mid, **o):
+    """Registra un ordine in attesa. Ritorna il numero, o None se è un doppione."""
+    ordini = st.setdefault("ordini", {})
+    ora = time.time()
+    for k in [k for k, v in ordini.items() if ora - v["t"] > 86400]:
+        del ordini[k]
+    for v in ordini.values():
+        if v["stato"] != "attesa" or v["mid"] != mid or ora - v["t"] > ORDINE_VALIDO:
+            continue
+        if all(v.get(k) == x for k, x in o.items()):
+            return None
+        if mid:
+            v["stato"] = "annullato"
+    st["n_ordine"] = st.get("n_ordine", 0) + 1
+    oid = str(st["n_ordine"])
+    ordini[oid] = {"t": ora, "stato": "attesa", "mid": mid, **o}
+    return oid
+
+
+def kb_conferma(oid, testo):
+    return _kb([[(f"✅ {testo}", f"ok|{oid}")], [("❌ Annulla", f"no|{oid}")]])
+
+
+def chiedi_compra(sym, importo, cfg, st, pf_all, mid=None):
+    if not _sym_ok(sym, cfg):
+        return
+    importo = round(float(importo), 2)
+    pf = pf_all["man"]
+    if importo < 1:
+        raise ValueError("importo minimo 1 €")
+    if importo > pf["cassa"]:
+        raise ValueError(f"liquidità insufficiente ({fmt_eur(pf['cassa'])} disponibili)")
+    d = dati(sym, cfg["lista"][sym], cfg)
+    _, dett = _costi_acquisto(importo, d, cfg)
+    oid = chiedi_ordine(st, mid, tipo="compra", sym=sym, imp=importo)
+    if oid is None:
+        return
+    r = [f"Spendi       {fmt_eur(importo):>12}", f"di cui costi {fmt_eur(sum(dett.values())):>12}",
+         f"Prezzo       {fmt(d['prezzo']):>10} {d['valuta']}",
+         f"Liquidità    {fmt_eur(pf['cassa']):>12}", f"dopo         {fmt_eur(pf['cassa'] - importo):>12}"]
+    p = pf["pos"].get(sym)
+    gia = f"\n⚠️ Hai già <b>{fmt_eur(p['costo_eur'])}</b> di {sym}: questo ordine si aggiunge." if p else ""
+    mostra(mid, f"🛒 <b>ORDINE #{oid} DA CONFERMARE</b>\nCompra <b>{sym}</b> (soldi finti)\n" + pre(r) + gia +
+           "\nFinché non confermi, non ho comprato niente.", kb_conferma(oid, f"Compra {importo:g} € di {sym}"))
+
+
+def chiedi_vendi(sym, cfg, st, pf_all, mid=None):
+    p = pf_all["man"]["pos"].get(sym)
+    if not p:
+        raise ValueError(f"non hai {sym} nel portafoglio simulato")
+    d = dati(sym, cfg["lista"].get(sym) or {"tipo": "crypto" if p["classe"] == "crypto" else "azione"}, cfg)
+    incasso, _ = _ricavo_vendita(p["qta"], d, cfg)
+    oid = chiedi_ordine(st, mid, tipo="vendi", sym=sym)
+    if oid is None:
+        return
+    r = [f"Investito    {fmt_eur(p['costo_eur']):>12}", f"Incassi circa {fmt_eur(incasso):>11}",
+         f"Risultato    {fmt_eur(incasso - p['costo_eur'], True):>12}"]
+    mostra(mid, f"🛒 <b>ORDINE #{oid} DA CONFERMARE</b>\nVendi tutto <b>{sym}</b> (soldi finti)\n" + pre(r) +
+           "\nFinché non confermi, non ho venduto niente.", kb_conferma(oid, f"Vendi tutto {sym}"))
+
+
+def esegui_ordine(oid, mid, cfg, st, pf_all):
+    o = st.get("ordini", {}).get(oid)
+    if not o:
+        edit(mid, f"⌛ L'ordine #{oid} non è più valido. Non ho fatto nulla.")
+        return
+    if o["stato"] != "attesa":
+        edit(mid, f"ℹ️ L'ordine #{oid} era già stato gestito ({o['stato']}): non l'ho ripetuto.",
+             _kb([[("💼 Portafoglio", "pf|man"), ("💱 Forex", "fh|")]]))
+        return
+    if time.time() - o["t"] > ORDINE_VALIDO:
+        o["stato"] = "scaduto"
+        edit(mid, f"⌛ <b>ORDINE #{oid} SCADUTO</b>\nSono passati più di 5 minuti e il prezzo può essere cambiato. "
+                  "Non ho usato soldi: rifai l'ordine.")
+        return
+    o["stato"] = "in corso"
+    save_json(STATE_FILE, st)  # prima di eseguire: dopo un crash l'ordine non riparte
+    try:
+        if o["tipo"] == "compra":
+            sym = o["sym"]
+            d = dati(sym, cfg["lista"][sym], cfg)
+            prima = pf_all["man"]["cassa"]
+            p, dett = compra(pf_all, "man", sym, o["imp"], d, cfg)
+            testo = msg_acquisto(p, dett, "man", sym, d, o["imp"], pf_all["man"]["cassa"]) + \
+                f" (prima {fmt_eur(prima)})\n📦 In totale hai investito in {sym}: <b>{fmt_eur(p['costo_eur'])}</b>"
+            kb = _kb([[("🎯 Stop/Target", f"st|{sym}"), ("🔍 Scheda", f"x|{sym}")], [("💼 Portafoglio", "pf|man")]])
+        elif o["tipo"] == "vendi":
+            sym = o["sym"]
+            p = pf_all["man"]["pos"].get(sym)
+            if not p:
+                raise ValueError(f"{sym} è già stato venduto")
+            info = cfg["lista"].get(sym) or {"tipo": "crypto" if p["classe"] == "crypto" else "azione"}
+            rec = vendi(pf_all, "man", sym, dati(sym, info, cfg), cfg, "manuale")
+            testo = msg_vendita(rec, "man", sym) + f"\n💶 Liquidità ora: <b>{fmt_eur(pf_all['man']['cassa'])}</b>"
+            kb = _kb([[("💼 Portafoglio", "pf|man")]])
+        elif o["tipo"] == "fx":
+            testo, kb = fx_esegui_apri(o, cfg, st, pf_all)
+        else:
+            testo, kb = fx_esegui_chiudi(o, cfg, pf_all)
+        o["stato"] = "eseguito"
+        save_json(PF_FILE, pf_all)
+        edit(mid, f"✅ <b>ORDINE #{oid} ESEGUITO</b>\n\n{testo}", kb)
+    except Exception as e:
+        if o["stato"] == "eseguito":
+            raise
+        o["stato"] = "rifiutato"
+        if not isinstance(e, ValueError):
+            log.exception("ordine %s", oid)
+        edit(mid, f"❌ <b>ORDINE #{oid} NON ESEGUITO</b>\n{str(e)[:150]}\nNon ho usato soldi.",
+             _kb([[("💼 Portafoglio", "pf|man"), ("💱 Forex", "fh|")]]))
+
+
+def annulla_ordine(oid, mid, st):
+    o = st.get("ordini", {}).get(oid)
+    if o and o["stato"] == "attesa":
+        o["stato"] = "annullato"
+        edit(mid, f"🚫 <b>ORDINE #{oid} ANNULLATO</b>\nNon ho usato soldi.",
+             _kb([[("💼 Portafoglio", "pf|man"), ("💱 Forex", "fh|")]]))
+
+
+# ================================================================= Forex (simulato)
+# spread in pip: listino eToro; leva massima per clienti privati UE (30 sulle valute principali, 20 sulle altre)
+FX_COPPIE = {
+    "EURUSD": {"pip": 0.0001, "spread": 1.0, "leva": 30}, "GBPUSD": {"pip": 0.0001, "spread": 2.0, "leva": 30},
+    "USDJPY": {"pip": 0.01, "spread": 1.0, "leva": 30}, "USDCAD": {"pip": 0.0001, "spread": 1.5, "leva": 30},
+    "AUDUSD": {"pip": 0.0001, "spread": 1.0, "leva": 20}, "EURJPY": {"pip": 0.01, "spread": 2.0, "leva": 30},
+    "USDCHF": {"pip": 0.0001, "spread": 1.5, "leva": 30}, "EURGBP": {"pip": 0.0001, "spread": 1.5, "leva": 30},
+    "GBPJPY": {"pip": 0.01, "spread": 3.0, "leva": 30}}
+FX_STRAT = {
+    "brk": {"nome": "Breakout 24 ore", "stop": 2.0, "target": 4.0, "barre": 26,
+            "regola": "Quando il prezzo chiude un'ora sopra il massimo delle ultime 24 ore, compra. "
+                      "Se chiude sotto il minimo, vende. Segue la forza del movimento. "
+                      "Stop a 2 ATR, target a 4 ATR, chiude comunque dopo 48 ore."},
+    "bande": {"nome": "Rientro nelle bande", "stop": 1.5, "target": 3.0, "barre": 32,
+              "regola": "Quando il mercato è senza direzione (ADX sotto 25) e il prezzo rientra nelle bande di "
+                        "Bollinger, punta sul ritorno verso la media. Stop a 1,5 ATR, target a 3 ATR, "
+                        "chiude la sera alle 21."}}
+FX_NOMI = {"man": "Tu", "brk": "Auto: Breakout 24 ore", "bande": "Auto: Rientro nelle bande"}
+FX_PROVA = ["              Breakout    Bande", "Operazioni         119       89",
+            "Vincenti           47%      42%", "Totale 10 mesi  +133 €     +3 €",
+            "", "Breakout, 30 giorni qualsiasi:", "  100 € → +5% nel 26% dei casi",
+            "  200 € → +5% nel 51% dei casi", "  in perdita    30% dei casi"]
+FX_MOTIVI = {"stop": "🛑 STOP LOSS", "target": "🎯 TARGET RAGGIUNTO", "tempo": "⏰ TEMPO SCADUTO",
+             "manuale": "🔴 CHIUSA DA TE", "weekend": "📅 CHIUSA PER IL WEEKEND", "sera": "🌙 CHIUSURA SERALE",
+             "margine": "⚠️ CHIUSA PER MARGINE"}
+
+
+def fx_nome(c):
+    return c[:3] + "/" + c[3:]
+
+
+def fx_p(c, p):
+    return fmt(p, 3 if c.endswith("JPY") else 5)
+
+
+def fx_pip(c, dist):
+    return dist / FX_COPPIE[c]["pip"]
+
+
+def fx_verso(lato):
+    return "🟢 COMPRA" if lato > 0 else "🔴 VENDI"
+
+
+def fx_aperto(n):
+    """Mercato valute: da domenica 23:00 a venerdì 23:00 ora italiana, chiuso a Natale e Capodanno."""
+    if (n.month, n.day) in ((12, 25), (1, 1)):
+        return False
+    g = n.weekday()
+    return g < 4 or (g == 4 and n.hour < 23) or (g == 6 and n.hour >= 23)
+
+
+def fx_prezzi(coppie):
+    """{coppia: prezzo medio} da TradingView; EUR/USD ha Binance come riserva."""
+    out = {}
+    for mercato, fonti in (("forex", ("FX_IDC", "FX", "OANDA")), ("global", ("FX_IDC", "FX", "OANDA"))):
+        manca = [c for c in coppie if c not in out]
+        if not manca:
+            break
+        try:
+            r = requests.post(f"https://scanner.tradingview.com/{mercato}/scan", timeout=20, headers=TV_HEADERS,
+                              data=json.dumps({"symbols": {"tickers": [f"{f}:{c}" for f in fonti for c in manca],
+                                                           "query": {"types": []}}, "columns": ["close"]}))
+            r.raise_for_status()
+            trovati = {x["s"]: x["d"][0] for x in r.json().get("data") or [] if x.get("d") and x["d"][0]}
+            for c in manca:
+                for f in fonti:
+                    if f"{f}:{c}" in trovati:
+                        out[c] = float(trovati[f"{f}:{c}"])
+                        break
+        except Exception as e:
+            log.warning("forex %s: %s", mercato, e)
+    if "EURUSD" in coppie and "EURUSD" not in out:
+        try:
+            out["EURUSD"] = float(_get(BINANCE, "/api/v3/ticker/price", {"symbol": "EURUSDT"})["price"])
+        except Exception as e:
+            log.warning("forex riserva: %s", e)
+    return out
+
+
+def fx_barra(barre, prezzo, t):
+    """Costruisce le candele da 1 ora [ora, apertura, max, min, chiusura]. True se ne è iniziata una nuova."""
+    h = int(t // 3600) * 3600
+    if barre and barre[-1][0] == h:
+        b = barre[-1]
+        b[2], b[3], b[4] = max(b[2], prezzo), min(b[3], prezzo), prezzo
+        return False
+    barre.append([h, prezzo, prezzo, prezzo, prezzo])
+    del barre[:-120]
+    return True
+
+
+def fx_storia_eurusd(prezzo):
+    """Ultimi giorni di EUR/USD da Binance (EURUSDT), riportati al prezzo attuale: evita l'attesa iniziale."""
+    k = _get(BINANCE, "/api/v3/klines", {"symbol": "EURUSDT", "interval": "1h", "limit": 120})
+    f = prezzo / float(k[-1][4])
+    out = []
+    for c in k[:-1]:
+        t = int(c[0]) // 1000
+        if fx_aperto(datetime.fromtimestamp(t, TZ) if TZ else datetime.fromtimestamp(t)):
+            out.append([t] + [float(x) * f for x in c[1:5]])
+    return out
+
+
+def _media_wilder(v, n):
+    m = sum(v[:n]) / n
+    for x in v[n:]:
+        m += (x - m) / n
+    return m
+
+
+def fx_indicatori(b):
+    """Indicatori sulle candele chiuse."""
+    tr, pdm, mdm = [], [], []
+    for i in range(1, len(b)):
+        _, _, h, lo, _ = b[i]
+        _, _, h0, l0, c0 = b[i - 1]
+        tr.append(max(h - lo, abs(h - c0), abs(lo - c0)))
+        up, dn = h - h0, l0 - lo
+        pdm.append(up if up > dn and up > 0 else 0.0)
+        mdm.append(dn if dn > up and dn > 0 else 0.0)
+    d = {"atr": _media_wilder(tr, 14), "adx": None}
+    if len(tr) >= 28:
+        a, p, m, dx = sum(tr[:14]) / 14, sum(pdm[:14]) / 14, sum(mdm[:14]) / 14, []
+        for i in range(14, len(tr)):
+            a += (tr[i] - a) / 14
+            p += (pdm[i] - p) / 14
+            m += (mdm[i] - m) / 14
+            dx.append(100 * abs(p - m) / (p + m) if p + m else 0.0)
+        d["adx"] = _media_wilder(dx, 14)
+    for nome, fine in (("ora", len(b)), ("prima", len(b) - 1)):
+        c = [x[4] for x in b[fine - 20:fine]]
+        m = sum(c) / 20
+        s = (sum((x - m) ** 2 for x in c) / 20) ** 0.5
+        d[nome] = {"c": c[-1], "su": m + 2 * s, "giu": m - 2 * s,
+                   "max24": max(x[2] for x in b[max(0, fine - 25):fine - 1]),
+                   "min24": min(x[3] for x in b[max(0, fine - 25):fine - 1])}
+    return d
+
+
+def fx_segnale(strat, b):
+    """(lato, motivo, atr) oppure None. lato +1 = compra, -1 = vendi."""
+    if len(b) < FX_STRAT[strat]["barre"]:
+        return None
+    d = fx_indicatori(b)
+    o, p = d["ora"], d["prima"]
+    if d["atr"] <= 0:
+        return None
+    if strat == "brk":
+        if o["c"] > o["max24"] and p["c"] <= p["max24"]:
+            return 1, "ha superato il massimo delle ultime 24 ore", d["atr"]
+        if o["c"] < o["min24"] and p["c"] >= p["min24"]:
+            return -1, "è sceso sotto il minimo delle ultime 24 ore", d["atr"]
+    elif d["adx"] is not None and d["adx"] < 25:
+        if p["c"] < p["giu"] and o["c"] >= o["giu"]:
+            return 1, "è rientrato dopo una discesa eccessiva", d["atr"]
+        if p["c"] > p["su"] and o["c"] <= o["su"]:
+            return -1, "è rientrato dopo una salita eccessiva", d["atr"]
+    return None
+
+
+# ----------------------------------------------------------------- conto Forex
+def fx_conto(cfg):
+    cap = cfg["forex"]["capitale"]
+    cambio = cap * cfg["costi"]["cambio_pct"] / 100  # euro -> dollari una volta sola
+    return {"cassa": cap - cambio, "iniziale": cap, "pos": {}, "storico": [], "equity": [],
+            "cambio": cambio, "creato": time.time()}
+
+
+def fx_conti(cfg, pf_all):
+    fx = pf_all.setdefault("fx", {})
+    for k in FX_NOMI:
+        if k not in fx:
+            fx[k] = fx_conto(cfg)
+    return fx
+
+
+def fx_piano(c, lato, strat, atr, prezzo, margine, cfg):
+    """Calcola ingresso, stop, target e quanto si vince o perde in euro."""
+    i, s = FX_COPPIE[c], FX_STRAT[strat]
+    leva = min(cfg["forex"]["leva"], i["leva"])
+    mezzo = i["spread"] * i["pip"] / 2
+    ent = prezzo + lato * mezzo
+    p = {"lato": lato, "strat": strat, "margine": margine, "leva": leva, "noz": margine * leva, "entrata": ent,
+         "stop": prezzo - lato * s["stop"] * atr, "target": prezzo + lato * s["target"] * atr,
+         "atr": atr, "swap": 0.0, "t": time.time()}
+    p["perdita"] = p["noz"] * lato * (p["stop"] - ent) / ent
+    p["guadagno"] = p["noz"] * lato * (p["target"] - ent) / ent
+    p["costo_spread"] = p["noz"] * 2 * mezzo / ent
+    return p
+
+
+def fx_valore(c, p, prezzo):
+    """(prezzo di uscita, risultato in euro) se chiudessi adesso."""
+    i = FX_COPPIE[c]
+    usc = prezzo - p["lato"] * i["spread"] * i["pip"] / 2
+    return usc, max(p["noz"] * p["lato"] * (usc - p["entrata"]) / p["entrata"] + p["swap"], -p["margine"])
+
+
+def fx_apri(conto, c, piano):
+    if c in conto["pos"]:
+        raise ValueError(f"hai già una posizione aperta su {fx_nome(c)}: chiudila prima")
+    if piano["margine"] > conto["cassa"] + 1e-9:
+        raise ValueError(f"soldi insufficienti nel conto Forex ({fmt_eur(conto['cassa'])} liberi)")
+    conto["cassa"] -= piano["margine"]
+    conto["pos"][c] = piano
+
+
+def fx_chiudi(conto, c, prezzo, motivo):
+    p = conto["pos"].pop(c)
+    usc, pnl = fx_valore(c, p, prezzo)
+    conto["cassa"] += p["margine"] + pnl
+    rec = {"t": time.time(), "c": c, "lato": p["lato"], "strat": p["strat"], "margine": p["margine"],
+           "entrata": p["entrata"], "uscita": usc, "pnl": pnl, "swap": p["swap"], "spread": p["costo_spread"],
+           "durata_h": (time.time() - p["t"]) / 3600, "motivo": motivo}
+    conto["storico"].append(rec)
+    return rec
+
+
+def fx_totale(conto, prezzi):
+    return conto["cassa"] + sum(p["margine"] + (fx_valore(c, p, prezzi[c])[1] if c in prezzi else 0.0)
+                                for c, p in conto["pos"].items())
+
+
+# ----------------------------------------------------------------- messaggi Forex
+def fx_msg_segnale(s, cfg, conto):
+    c, lato = s["c"], s["lato"]
+    base = fx_piano(c, lato, s["strat"], s["atr"], s["prezzo"], 100, cfg)
+    verso = "guadagni se il prezzo sale" if lato > 0 else "guadagni se il prezzo scende"
+    r = [f"Prezzo  {fx_p(c, base['entrata']):>10}",
+         f"Stop    {fx_p(c, base['stop']):>10}  {fmt(fx_pip(c, abs(base['stop'] - s['prezzo'])), 0):>4} pip",
+         f"Target  {fx_p(c, base['target']):>10}  {fmt(fx_pip(c, abs(base['target'] - s['prezzo'])), 0):>4} pip"]
+    t = [f"{'Metti':>6} {'se perdi':>10} {'se vinci':>10}"]
+    for m in cfg["forex"]["importi"]:
+        t.append(f"{m:>4} € {fmt_eur(base['perdita'] * m / 100, True):>10} {fmt_eur(base['guadagno'] * m / 100, True):>10}")
+    testo = (f"📢 <b>SEGNALE · {fx_verso(lato)} {fx_nome(c)}</b>\n<i>{verso}</i>\n"
+             f"🤖 {FX_STRAT[s['strat']]['nome']}: {s['motivo']}\n" + pre(r) + "\n" + pre(t) +
+             f"\nLeva 1:{base['leva']} · valido 1 ora · soldi finti\n<b>Quanto ci metti?</b> "
+             f"(liberi {fmt_eur(conto['cassa'])})")
+    kb = _kb([[(f"{m} €", f"fs|{s['id']}|{m}") for m in cfg["forex"]["importi"]],
+              [("✏️ Altro importo", f"fs|{s['id']}|altro"), ("🚫 Ignora", f"fs|{s['id']}|no")]])
+    return testo, kb
+
+
+def fx_msg_chiusa(rec, conto):
+    c = rec["c"]
+    r = [f"Entrata    {fx_p(c, rec['entrata']):>12}", f"Uscita     {fx_p(c, rec['uscita']):>12}",
+         f"Investito  {fmt_eur(rec['margine']):>12}", "───────────────────────",
+         f"RISULTATO  {fmt_eur(rec['pnl'], True):>12}",
+         f"spread incluso {fmt_eur(-rec['spread'], True):>8}"]
+    if rec["swap"]:
+        r.append(f"notte (stima) {fmt_eur(rec['swap'], True):>9}")
+    return (f"{FX_MOTIVI[rec['motivo']]} · <b>{fx_nome(c)}</b> (soldi finti)\n" + pre(r) +
+            f"\n{'✅' if rec['pnl'] >= 0 else '❌'} Durata {rec['durata_h']:.0f} ore · liberi ora <b>{fmt_eur(conto['cassa'])}</b>")
+
+
+def fx_obiettivo(conto, tot, cfg):
+    f = cfg["forex"]
+    guad, meta = tot - conto["iniziale"], conto["iniziale"] * f["obiettivo_pct"] / 100
+    q = max(0.0, min(1.0, guad / meta))
+    giorni = max(0, f["giorni"] - int((time.time() - conto["creato"]) / 86400))
+    return guad, meta, "█" * round(q * 10) + "░" * (10 - round(q * 10)), giorni
+
+
+def fx_home(cfg, st, pf_all):
+    conto = fx_conti(cfg, pf_all)["man"]
+    prezzi = fx_prezzi(list(conto["pos"])) if conto["pos"] else {}
+    tot = fx_totale(conto, prezzi)
+    guad, meta, barra, giorni = fx_obiettivo(conto, tot, cfg)
+    r = [f"Valore     {fmt_eur(tot):>12}", f"Risultato  {fmt_eur(guad, True):>12}",
+         f"Liberi     {fmt_eur(conto['cassa']):>12}", "",
+         f"Obiettivo  {fmt_eur(meta, True):>12}", f"{barra}  {fmt(guad / meta * 100, 0)}%", f"Mancano {giorni} giorni"]
+    testo = "💱 <b>Forex</b> · conto finto separato\n" + pre(r)
+    righe = []
+    for c, p in conto["pos"].items():
+        v = fmt_eur(fx_valore(c, p, prezzi[c])[1], True) if c in prezzi else "n/d"
+        righe.append(f"{'▲' if p['lato'] > 0 else '▼'} {fx_nome(c)} {fmt(p['margine'], 0):>4} € {v:>10}")
+    testo += "\n<b>Posizioni aperte</b>\n" + pre(righe) if righe else "\nNessuna posizione aperta."
+    pronte = sum(1 for c in cfg["forex"]["coppie"] if len(st.get("fx_barre", {}).get(c, [])) > FX_STRAT["brk"]["barre"])
+    testo += f"\n📡 Coppie pronte per i segnali: <b>{pronte}/{len(cfg['forex']['coppie'])}</b>"
+    if not fx_aperto(now()):
+        testo += "\n🌙 Mercato valute chiuso adesso."
+    kb = [[(f"🔍 {fx_nome(c)}", f"fp|{c}") for c in list(conto["pos"])[i:i + 3]] for i in range(0, len(conto["pos"]), 3)]
+    kb += [[("📡 Coppie", "fd|"), ("📚 Strategie", "ft|")], [("📊 Report", "fr|"), ("📈 Grafico", "fg|")],
+           [("⚙️ Rischio", "fi|"), ("🔄 Aggiorna", "fh|")]]
+    return testo, _kb(kb)
+
+
+def fx_msg_posizione(c, cfg, pf_all):
+    p = fx_conti(cfg, pf_all)["man"]["pos"].get(c)
+    if not p:
+        return f"Non hai posizioni aperte su {fx_nome(c)}.", _kb([[("💱 Forex", "fh|")]])
+    pr = fx_prezzi([c])
+    r = [f"Investito  {fmt_eur(p['margine']):>12}", f"Leva               1:{p['leva']}",
+         f"Entrata    {fx_p(c, p['entrata']):>12}"]
+    if c in pr:
+        usc, pnl = fx_valore(c, p, pr[c])
+        r += [f"Adesso     {fx_p(c, usc):>12}", f"P&amp;L        {fmt_eur(pnl, True):>12}"]
+    r += [f"Stop       {fx_p(c, p['stop']):>12}  {fmt_eur(p['perdita'], True)}",
+          f"Target     {fx_p(c, p['target']):>12}  {fmt_eur(p['guadagno'], True)}"]
+    return (f"{fx_verso(p['lato'])} · <b>{fx_nome(c)}</b> (soldi finti)\n" + pre(r) +
+            f"\n🤖 {FX_STRAT[p['strat']]['nome']}\nSi chiude da sola a stop, target o fine tempo.",
+            _kb([[("🔴 Chiudi adesso", f"fc|{c}")], [("🔄 Aggiorna", f"fp|{c}"), ("💱 Forex", "fh|")]]))
+
+
+def fx_msg_report(cfg, pf_all):
+    fx = fx_conti(cfg, pf_all)
+    prezzi = fx_prezzi(sorted({c for k in FX_NOMI for c in fx[k]["pos"]}))
+    out = ["📊 <b>Report Forex</b>"]
+    for k, nome in FX_NOMI.items():
+        a, st = fx[k], fx[k]["storico"]
+        tot = fx_totale(a, prezzi)
+        vinte = sum(1 for x in st if x["pnl"] > 0)
+        r = [f"Valore      {fmt_eur(tot):>12}", f"Rendimento  {freccia((tot / a['iniziale'] - 1) * 100):>12}",
+             f"Chiuse      {len(st):>12}", f"Vincenti    {(f'{vinte / len(st) * 100:.0f}%' if st else 'n/d'):>12}",
+             f"Costi       {fmt_eur(a['cambio'] + sum(x['spread'] - x['swap'] for x in st)):>12}"]
+        out.append(f"\n<b>{nome}</b>\n" + pre(r))
+    ult = [f"{'✅' if x['pnl'] >= 0 else '❌'}{'▲' if x['lato'] > 0 else '▼'} {fx_nome(x['c'])} "
+           f"{fmt_eur(x['pnl'], True):>9} {x['motivo']}" for x in fx["man"]["storico"][-8:][::-1]]
+    if ult:
+        out.append("\n<b>Le tue ultime operazioni</b>\n" + pre(ult))
+    out.append(f"\nI conti automatici mettono {fmt_eur(cfg['forex']['importo_auto'])} su ogni segnale. "
+               "Il cambio iniziale in dollari è già nei costi.")
+    return "\n".join(out), _kb([[("📈 Grafico", "fg|"), ("💱 Forex", "fh|")]])
+
+
+def fx_msg_strategie(cfg):
+    att = cfg["forex"]["avvisi"]
+    out = ["📚 <b>Strategie Forex</b>\nL'ATR è quanto si muove in media il prezzo in un'ora."]
+    for k, s in FX_STRAT.items():
+        out.append(f"\n🤖 <b>{s['nome']}</b> · avvisi {'accesi 🔔' if k in att else 'spenti 🔕'}\n{s['regola']}")
+    out.append("\n<b>Prova su dati veri</b> (EUR/USD, apr 2017 – feb 2018, 100 € a leva 30)\n" + pre(FX_PROVA) +
+               "\nÈ una sola coppia in un solo periodo: serve a scartare le idee pessime, non a prevedere.")
+    kb = [[(f"{'🔕 Spegni' if k in att else '🔔 Accendi'} {s['nome']}", f"fa|{k}")] for k, s in FX_STRAT.items()]
+    return "\n".join(out), _kb(kb + [[("💱 Forex", "fh|")]])
+
+
+def fx_msg_rischio(cfg):
+    f = cfg["forex"]
+    testo = ("⚙️ <b>Rischio Forex</b>\nLa leva moltiplica guadagni <b>e</b> perdite: con 100 € a leva 30 muovi 3.000 €, "
+             "quindi se il prezzo va contro dell'1% perdi 30 €.\n" +
+             pre([f"Leva massima      1:{f['leva']}", f"Chiusura serale   {'sì, 21:00' if f['chiusura_sera'] else 'no'}",
+                  "Chiusura weekend  venerdì 21:30"]))
+    return testo, _kb([[(("✅ " if f["leva"] == x else "") + f"1:{x}", f"fl|{x}") for x in (5, 10, 20, 30)],
+                       [("🌙 " + ("Spegni" if f["chiusura_sera"] else "Accendi") + " chiusura serale", "fe|")],
+                       [("💱 Forex", "fh|")]])
+
+
+def fx_msg_coppie(cfg, st):
+    coppie = cfg["forex"]["coppie"]
+    prezzi = fx_prezzi(coppie)
+    r = []
+    for c in coppie:
+        n = max(0, len(st.get("fx_barre", {}).get(c, [])) - 1)
+        serve = FX_STRAT["brk"]["barre"]
+        r.append(f"{fx_nome(c)} {fx_p(c, prezzi[c]) if c in prezzi else 'n/d':>10}  "
+                 + ("pronta" if n >= serve else f"{n}/{serve} ore"))
+    return ("📡 <b>Coppie seguite</b>\n" + pre(r) + "\nOgni coppia dà segnali dopo 26 ore di prezzi raccolti. "
+            "I segnali arrivano dal lunedì al venerdì, tra le 8 e le 19 (venerdì fino alle 17).",
+            _kb([[("🔄 Aggiorna", "fd|"), ("💱 Forex", "fh|")]]))
+
+
+def fx_grafico(cfg, pf_all):
+    fx = fx_conti(cfg, pf_all)
+    ts = [t for t, _ in _riduci(fx["man"]["equity"])]
+    if len(ts) < 2:
+        return None
+    ds = []
+    for k, col in (("man", "#1f77b4"), ("brk", "#ff7f0e"), ("bande", "#2ca02c")):
+        v = dict((t, x) for t, x in fx[k]["equity"])
+        ds.append({"label": FX_NOMI[k], "data": [v.get(t) for t in ts], "fill": False, "borderColor": col,
+                   "pointRadius": 0, "borderWidth": 2})
+    meta = cfg["forex"]["capitale"] * (1 + cfg["forex"]["obiettivo_pct"] / 100)
+    ds.append({"label": "Obiettivo", "data": [round(meta, 2)] * len(ts), "fill": False, "borderColor": "#999",
+               "borderDash": [5, 5], "pointRadius": 0, "borderWidth": 1})
+    return _quickchart({"type": "line", "data": {"labels": _etichette(ts), "datasets": ds},
+                        "options": {"title": {"display": True, "text": "Conti Forex simulati (€)"},
+                                    "legend": {"position": "bottom"},
+                                    "scales": {"xAxes": [{"ticks": {"maxTicksLimit": 8}}]}}})
+
+
+# ----------------------------------------------------------------- ordini Forex
+def fx_chiedi_apri(sid, importo, cfg, st, pf_all, mid):
+    s = st.get("fx_segnali", {}).get(sid)
+    if not s or time.time() - s["t"] > 3600:
+        edit(mid, "⌛ Questo segnale è scaduto (vale 1 ora). Non ho usato soldi.", _kb([[("💱 Forex", "fh|")]]))
+        return
+    conto, c = fx_conti(cfg, pf_all)["man"], s["c"]
+    if importo < 10:
+        raise ValueError("importo minimo 10 €")
+    if c in conto["pos"]:
+        raise ValueError(f"hai già una posizione aperta su {fx_nome(c)}: chiudila prima")
+    if importo > conto["cassa"]:
+        raise ValueError(f"soldi insufficienti nel conto Forex ({fmt_eur(conto['cassa'])} liberi)")
+    oid = chiedi_ordine(st, mid, tipo="fx", sid=sid, imp=importo)
+    if oid is None:
+        return
+    p = fx_piano(c, s["lato"], s["strat"], s["atr"], s["prezzo"], importo, cfg)
+    r = [f"Metti      {fmt_eur(importo):>12}", f"Muovi      {fmt_eur(p['noz']):>12} (1:{p['leva']})",
+         f"Se perdi   {fmt_eur(p['perdita'], True):>12}", f"Se vinci   {fmt_eur(p['guadagno'], True):>12}",
+         f"Liberi dopo {fmt_eur(conto['cassa'] - importo):>11}"]
+    alto = -p["perdita"] / conto["iniziale"] * 100
+    avv = f"\n⚠️ Se va male perdi il {fmt(alto, 1)}% del conto in un colpo solo." if alto > 3 else ""
+    mostra(mid, f"🛒 <b>ORDINE #{oid} DA CONFERMARE</b>\n{fx_verso(s['lato'])} <b>{fx_nome(c)}</b> (soldi finti)\n" + pre(r) +
+           avv + "\nFinché non confermi, non ho aperto niente.", kb_conferma(oid, f"Conferma {importo:g} €"))
+
+
+def fx_esegui_apri(o, cfg, st, pf_all):
+    s = st.get("fx_segnali", {}).get(o["sid"])
+    if not s or time.time() - s["t"] > 3600 + ORDINE_VALIDO:
+        raise ValueError("il segnale è scaduto")
+    if not fx_aperto(now()):
+        raise ValueError("il mercato delle valute è chiuso")
+    c = s["c"]
+    pr = fx_prezzi([c])
+    if c not in pr:
+        raise ValueError("prezzo non disponibile in questo momento, riprova")
+    if abs(pr[c] - s["prezzo"]) > s["atr"]:
+        raise ValueError("dal segnale il prezzo si è già spostato troppo")
+    conto = fx_conti(cfg, pf_all)["man"]
+    p = fx_piano(c, s["lato"], s["strat"], s["atr"], pr[c], o["imp"], cfg)
+    fx_apri(conto, c, p)
+    r = [f"Investito  {fmt_eur(p['margine']):>12}", f"Entrata    {fx_p(c, p['entrata']):>12}",
+         f"Stop       {fx_p(c, p['stop']):>12}  {fmt_eur(p['perdita'], True)}",
+         f"Target     {fx_p(c, p['target']):>12}  {fmt_eur(p['guadagno'], True)}",
+         f"Liberi ora {fmt_eur(conto['cassa']):>12}"]
+    return (f"{fx_verso(p['lato'])} <b>{fx_nome(c)}</b> (soldi finti)\n" + pre(r) +
+            "\nLa seguo io: ti scrivo quando si chiude.", _kb([[("🔍 Posizione", f"fp|{c}"), ("💱 Forex", "fh|")]]))
+
+
+def fx_chiedi_chiudi(c, cfg, st, pf_all, mid):
+    p = fx_conti(cfg, pf_all)["man"]["pos"].get(c)
+    if not p:
+        raise ValueError(f"nessuna posizione aperta su {fx_nome(c)}")
+    pr = fx_prezzi([c])
+    if c not in pr:
+        raise ValueError("prezzo non disponibile in questo momento, riprova")
+    oid = chiedi_ordine(st, mid, tipo="fxc", c=c)
+    if oid is None:
+        return
+    mostra(mid, f"🛒 <b>ORDINE #{oid} DA CONFERMARE</b>\nChiudi <b>{fx_nome(c)}</b> (soldi finti)\n" +
+           pre([f"Risultato circa {fmt_eur(fx_valore(c, p, pr[c])[1], True):>10}"]), kb_conferma(oid, "Chiudi adesso"))
+
+
+def fx_esegui_chiudi(o, cfg, pf_all):
+    conto, c = fx_conti(cfg, pf_all)["man"], o["c"]
+    if c not in conto["pos"]:
+        raise ValueError(f"{fx_nome(c)} si era già chiusa")
+    pr = fx_prezzi([c])
+    if c not in pr:
+        raise ValueError("prezzo non disponibile in questo momento, riprova")
+    if not fx_aperto(now()):
+        raise ValueError("il mercato delle valute è chiuso")
+    return fx_msg_chiusa(fx_chiudi(conto, c, pr[c], "manuale"), conto), _kb([[("💱 Forex", "fh|")]])
+
+
+# ----------------------------------------------------------------- controllo periodico Forex
+def fx_uscita(c, p, prezzo, n, cfg):
+    """Motivo per cui la posizione va chiusa adesso, o None."""
+    usc, pnl = fx_valore(c, p, prezzo)
+    if (usc - p["stop"]) * p["lato"] <= 0:
+        return "stop"
+    if (usc - p["target"]) * p["lato"] >= 0:
+        return "target"
+    if pnl <= -p["margine"] / 2:
+        return "margine"
+    if n.weekday() == 4 and (n.hour, n.minute) >= (21, 30):
+        return "weekend"
+    if n.hour >= 21 and (cfg["forex"]["chiusura_sera"] or p["strat"] == "bande"):
+        return "sera"
+    if time.time() - p["t"] >= 48 * 3600:
+        return "tempo"
+    return None
+
+
+def fx_controlla(cfg, st, pf_all):
+    f, n = cfg["forex"], now()
+    if not f["attivo"] or not fx_aperto(n):
+        return
+    fx = fx_conti(cfg, pf_all)
+    coppie = list(dict.fromkeys(f["coppie"] + [c for k in FX_NOMI for c in fx[k]["pos"]]))
+    prezzi = fx_prezzi(coppie)
+    if not prezzi:
+        st["fx_errori"] = st.get("fx_errori", 0) + 1
+        if st["fx_errori"] == 10:
+            send("⚠️ Non riesco a leggere i prezzi del Forex da 10 controlli. Mandami <code>bot-log</code>.")
+        return
+    st["fx_errori"] = 0
+    # 1) costo della notte, una volta al giorno dopo le 23 (mercoledì vale triplo)
+    oggi = n.strftime("%Y-%m-%d")
+    if n.hour >= 23 and st.get("fx_notte") != oggi:
+        st["fx_notte"] = oggi
+        for k in FX_NOMI:
+            for p in fx[k]["pos"].values():
+                p["swap"] -= p["noz"] * f["notte_pct"] / 100 * (3 if n.weekday() == 2 else 1)
+    # 2) stop, target e scadenze
+    for k in FX_NOMI:
+        for c in list(fx[k]["pos"]):
+            if c not in prezzi:
+                continue
+            motivo = fx_uscita(c, fx[k]["pos"][c], prezzi[c], n, cfg)
+            if motivo:
+                rec = fx_chiudi(fx[k], c, prezzi[c], motivo)
+                if k == "man":
+                    save_json(PF_FILE, pf_all)
+                    send(fx_msg_chiusa(rec, fx[k]), _kb([[("💱 Forex", "fh|"), ("📊 Report", "fr|")]]))
+    # 3) candele e segnali alla chiusura di ogni ora
+    tutte = st.setdefault("fx_barre", {})
+    for c in f["coppie"]:
+        if c not in prezzi:
+            continue
+        b = tutte.setdefault(c, [])
+        if c == "EURUSD" and len(b) < 26:
+            try:
+                b[:] = fx_storia_eurusd(prezzi[c])
+            except Exception as e:
+                log.warning("storia EURUSD: %s", e)
+        t = time.time()
+        if not fx_barra(b, prezzi[c], t) or len(b) < 3:
+            continue
+        ora = b[-1][0]
+        if b[-2][0] != ora - 3600 or b[-3][0] != ora - 7200 or t - ora > 900:
+            continue  # manca qualche ora: niente segnali su dati bucati
+        if n.weekday() > 4 or not 8 <= n.hour <= (17 if n.weekday() == 4 else 19):
+            continue
+        for strat in FX_STRAT:
+            s = fx_segnale(strat, b[:-1])
+            if s:
+                fx_nuovo_segnale(c, strat, *s, prezzi[c], cfg, st, fx)
+    # 4) valore dei conti ogni ora e obiettivo
+    if time.time() - st.get("fx_foto", 0) >= 3540:
+        st["fx_foto"] = time.time()
+        for k in FX_NOMI:
+            fx[k]["equity"].append([int(st["fx_foto"]), round(fx_totale(fx[k], prezzi), 2)])
+            del fx[k]["equity"][:-24 * 60]
+    a = fx["man"]
+    tot = fx_totale(a, prezzi)
+    if not a.get("meta") and tot >= a["iniziale"] * (1 + f["obiettivo_pct"] / 100):
+        a["meta"] = True
+        send(f"🏁 <b>Obiettivo raggiunto!</b> Il conto Forex vale {fmt_eur(tot)}, cioè almeno il "
+             f"{f['obiettivo_pct']:g}% in più (soldi finti).", _kb([[("💱 Forex", "fh|"), ("📊 Report", "fr|")]]))
+    save_json(PF_FILE, pf_all)
+
+
+def fx_nuovo_segnale(c, strat, lato, motivo, atr, prezzo, cfg, st, fx):
+    f = cfg["forex"]
+    auto = fx[strat]
+    if c not in auto["pos"] and auto["cassa"] >= f["importo_auto"]:
+        fx_apri(auto, c, fx_piano(c, lato, strat, atr, prezzo, f["importo_auto"], cfg))
+    if strat not in f["avvisi"]:
+        return
+    mia = fx["man"]["pos"].get(c)
+    if mia:
+        if mia["lato"] != lato:
+            pnl = fx_valore(c, mia, prezzo)[1]
+            send(f"📢 <b>SEGNALE DI USCITA · {fx_nome(c)}</b>\n🤖 Il prezzo {motivo}: va contro la tua posizione.\n" +
+                 pre([f"Risultato ora {fmt_eur(pnl, True):>10}"]) + "\nSe non fai nulla resta aperta fino a stop o target.",
+                 _kb([[("🔴 Chiudi adesso", f"fc|{c}")], [("🔍 Posizione", f"fp|{c}")]]))
+        return
+    seg = st.setdefault("fx_segnali", {})
+    for k in [k for k, v in seg.items() if time.time() - v["t"] > 86400]:
+        del seg[k]
+    st["n_segnale"] = st.get("n_segnale", 0) + 1
+    s = {"id": str(st["n_segnale"]), "c": c, "strat": strat, "lato": lato, "motivo": motivo, "atr": atr,
+         "prezzo": prezzo, "t": time.time()}
+    seg[s["id"]] = s
+    send(*fx_msg_segnale(s, cfg, fx["man"]))
+
+
+def fx_callback(parti, cq, cfg, st, pf_all):
+    tipo, arg, mid = parti[0], parti[1], cq["message"]["message_id"]
+    if tipo == "fs":
+        if parti[2] == "no":
+            edit(mid, "🚫 Segnale ignorato. Non ho usato soldi.", _kb([[("💱 Forex", "fh|")]]))
+        elif parti[2] == "altro":
+            st["attesa_importo"] = {"sid": arg, "t": time.time()}
+            send("✏️ Scrivimi solo la cifra in euro, per esempio <code>150</code>.")
+        else:
+            fx_chiedi_apri(arg, float(parti[2]), cfg, st, pf_all, mid)
+        return
+    if tipo == "fc":
+        fx_chiedi_chiudi(arg, cfg, st, pf_all, mid)
+        return
+    answer_cb(cq["id"])
+    if tipo == "fg":
+        png = fx_grafico(cfg, pf_all)
+        if png:
+            send_photo(png, "📈 <b>Conti Forex simulati</b>: tu e le due strategie", _kb([[("💱 Forex", "fh|")]]))
+        else:
+            send("📈 Il grafico Forex aggiunge un punto all'ora: riprova tra qualche ora.")
+        return
+    if tipo == "fa":
+        av = cfg["forex"]["avvisi"]
+        av.remove(arg) if arg in av else av.append(arg)
+    elif tipo == "fl":
+        cfg["forex"]["leva"] = int(arg)
+    elif tipo == "fe":
+        cfg["forex"]["chiusura_sera"] = not cfg["forex"]["chiusura_sera"]
+    if tipo in ("fa", "fl", "fe"):
+        save_json(CONFIG_FILE, cfg)
+    vista = {"fh": lambda: fx_home(cfg, st, pf_all), "fp": lambda: fx_msg_posizione(arg, cfg, pf_all),
+             "fr": lambda: fx_msg_report(cfg, pf_all), "fd": lambda: fx_msg_coppie(cfg, st),
+             "ft": lambda: fx_msg_strategie(cfg), "fa": lambda: fx_msg_strategie(cfg),
+             "fi": lambda: fx_msg_rischio(cfg), "fl": lambda: fx_msg_rischio(cfg),
+             "fe": lambda: fx_msg_rischio(cfg)}[tipo]()
+    edit(mid, *vista) if cq["message"].get("text") else send(*vista)
+
+
 # ================================================================= comandi testuali
 AIUTO = """🤖 <b>Come si usa</b>
 Usa i pulsanti in basso 👇 oppure i comandi.
 
+<b>Forex</b> (soldi finti, conto separato)
+/forex – conto, obiettivo, segnali, strategie
+/fxreset – ricomincia il conto Forex
+
 <b>Simulatore</b> (soldi finti, costi eToro)
+Ogni ordine va confermato e ha un numero.
 /compra NVDA 100 – compra 100 € di NVDA
 /vendi NVDA – vende tutta la posizione
 /stop NVDA 5 · /target NVDA 10 · /trailing NVDA 8
@@ -1264,28 +2063,6 @@ def _sym_ok(sym, cfg):
     return True
 
 
-def cmd_compra(sym, importo, cfg, pf_all):
-    if not _sym_ok(sym, cfg):
-        return
-    d = dati(sym, cfg["lista"][sym], cfg)
-    p, dett = compra(pf_all, "man", sym, importo, d, cfg)
-    save_json(PF_FILE, pf_all)
-    send(msg_acquisto(p, dett, "man", sym, d, float(importo), pf_all["man"]["cassa"]),
-         _kb([[("🎯 Stop/Target", f"st|{sym}"), ("🔍 Scheda", f"x|{sym}")],
-              [("💼 Portafoglio", "pf|man")]]))
-
-
-def cmd_vendi(sym, cfg, pf_all):
-    if sym not in pf_all["man"]["pos"]:
-        send(f"Non hai {sym} nel portafoglio simulato.")
-        return
-    info = cfg["lista"].get(sym) or {"tipo": "azione"}
-    d = dati(sym, info, cfg)
-    rec = vendi(pf_all, "man", sym, d, cfg, "manuale")
-    save_json(PF_FILE, pf_all)
-    send(msg_vendita(rec, "man", sym), _kb([[("💼 Portafoglio", "pf|man"), ("📈 Grafico", f"g|{sym}")]]))
-
-
 def imposta_livello(sym, campo, val, pf_all):
     p = pf_all["man"]["pos"].get(sym)
     if not p:
@@ -1308,6 +2085,13 @@ def comando(testo, cfg, st, pf_all):
         send(AIUTO, MENU)
     elif cmd == "/prezzi":
         send(msg_prezzi(cfg), tastiera_prezzi(cfg))
+    elif cmd in ("/forex", "/fx"):
+        send(*fx_home(cfg, st, pf_all))
+    elif cmd == "/fxreset":
+        pf_all["fx"] = {k: fx_conto(cfg) for k in FX_NOMI}
+        save_json(PF_FILE, pf_all)
+        send(f"🔄 Conto Forex ricominciato: {fmt_eur(cfg['forex']['capitale'])} finti, obiettivo "
+             f"{cfg['forex']['obiettivo_pct']:g}% in {cfg['forex']['giorni']} giorni.")
     elif cmd == "/riepilogo":
         send(riepilogo(cfg, pf_all))
     elif cmd in ("/portafoglio", "/pf"):
@@ -1327,11 +2111,14 @@ def comando(testo, cfg, st, pf_all):
             invia_grafico("_pf", cfg, pf_all)
     elif cmd == "/compra" and len(a) == 2:
         try:
-            cmd_compra(a[0].upper(), parse_num(a[1]), cfg, pf_all)
+            chiedi_compra(a[0].upper(), parse_num(a[1]), cfg, st, pf_all)
         except ValueError as e:
             send(f"❌ {e}")
     elif cmd == "/vendi" and len(a) >= 1:
-        cmd_vendi(a[0].upper(), cfg, pf_all)
+        try:
+            chiedi_vendi(a[0].upper(), cfg, st, pf_all)
+        except ValueError as e:
+            send(f"❌ {e}")
     elif cmd in ("/stop", "/target", "/trailing") and len(a) == 2:
         campo = {"/stop": "stop_pct", "/target": "target_pct", "/trailing": "trailing_pct"}[cmd]
         val = None if a[1].lower() == "off" else abs(parse_num(a[1]))
@@ -1341,10 +2128,10 @@ def comando(testo, cfg, st, pf_all):
     elif cmd == "/reset":
         if a and a[0].lower() == "conferma":
             cap = cfg["simulatore"]["capitale"]
-            prezzi = pf_all.get("prezzi", {})
+            prezzi, forex = pf_all.get("prezzi", {}), pf_all.get("fx", {})
             pf_all.clear()
             pf_all.update({k: nuovo_pf(cap) for k in NOMI_PF})
-            pf_all["prezzi"] = prezzi
+            pf_all["prezzi"], pf_all["fx"] = prezzi, forex
             save_json(PF_FILE, pf_all)
             send(f"🔄 Simulazione ricominciata: {fmt_eur(cap)} per ogni portafoglio.")
         else:
@@ -1537,11 +2324,19 @@ def callback(cq, cfg, st, pf_all):
                 send(msg_report(cfg, pf_all), _kb([[("📈 Grafico", "g|_pf")]]))
         elif tipo == "b":  # compra
             sym, imp = parti[1], float(parti[2])
-            answer_cb(cq["id"], f"Compro {imp:g} € di {sym}…")
-            cmd_compra(sym, imp, cfg, pf_all)
+            answer_cb(cq["id"])
+            chiedi_compra(sym, imp, cfg, st, pf_all, mid)
         elif tipo == "s":  # vendi
-            answer_cb(cq["id"], f"Vendo {parti[1]}…")
-            cmd_vendi(parti[1], cfg, pf_all)
+            answer_cb(cq["id"])
+            chiedi_vendi(parti[1], cfg, st, pf_all, mid)
+        elif tipo == "ok":
+            answer_cb(cq["id"])
+            esegui_ordine(parti[1], mid, cfg, st, pf_all)
+        elif tipo == "no":
+            answer_cb(cq["id"], "Annullato")
+            annulla_ordine(parti[1], mid, st)
+        elif tipo in ("fh", "fp", "fr", "fd", "ft", "fa", "fi", "fl", "fe", "fg", "fs", "fc"):
+            fx_callback(parti, cq, cfg, st, pf_all)
         elif tipo == "st":  # menu stop/target
             sym = parti[1]
             p = pf_all["man"]["pos"].get(sym)
@@ -1618,41 +2413,73 @@ def callback(cq, cfg, st, pf_all):
         send(f"❌ Errore: {str(e)[:100]}")
 
 
-def leggi_comandi(cfg, st, pf_all):
+def elabora(u, cfg, st, pf_all):
+    """Gestisce un aggiornamento di Telegram (messaggio o pulsante)."""
     global _BUFFER
-    for u in get_updates(st.get("offset", 0)):
-        st["offset"] = u["update_id"] + 1
-        if "callback_query" in u:
-            cq = u["callback_query"]
-            if str(cq.get("message", {}).get("chat", {}).get("id")) == CHAT_ID:
-                callback(cq, cfg, st, pf_all)
-            save_json(STATE_FILE, st)
-            continue
-        msg = u.get("message") or {}
-        if str(msg.get("chat", {}).get("id")) != CHAT_ID:
-            continue  # ignora chiunque non sia tu
-        testo = msg.get("text", "")
-        righe = [r.strip() for r in testo.splitlines()
-                 if r.strip().startswith("/") or r.strip() in MENU_TESTI]
-        if not righe:
-            if testo.strip():
-                send("Usa i pulsanti in basso 👇 o /aiuto", MENU)
-            continue
-        multi = len(righe) > 1
-        if multi:
-            _BUFFER = []
-        for r in righe:
-            try:
-                comando(r, cfg, st, pf_all)
-            except Exception as e:
-                log.exception("comando %s", r)
-                send(f"❌ Errore in {r}: {str(e)[:100]}")
-        if multi:
-            risposte, _BUFFER = _BUFFER, None
-            testo = "\n".join(risposte)
-            for i in range(0, len(testo), 3800):
-                send(testo[i:i + 3800])
+    st["offset"] = u["update_id"] + 1
+    if "callback_query" in u:
+        cq = u["callback_query"]
+        if str(cq.get("message", {}).get("chat", {}).get("id")) == CHAT_ID:
+            callback(cq, cfg, st, pf_all)
+        return
+    msg = u.get("message") or {}
+    if str(msg.get("chat", {}).get("id")) != CHAT_ID:
+        return  # ignora chiunque non sia tu
+    testo = msg.get("text", "")
+    att = st.pop("attesa_importo", None)
+    if att and time.time() - att["t"] < 600 and re.fullmatch(r"\s*\d+([.,]\d+)?\s*€?\s*", testo):
+        try:
+            fx_chiedi_apri(att["sid"], round(parse_num(testo.strip()), 2), cfg, st, pf_all, None)
+        except ValueError as e:
+            send(f"❌ {e}")
+        return
+    righe = [r.strip() for r in testo.splitlines()
+             if r.strip().startswith("/") or r.strip() in MENU_TESTI]
+    if not righe:
+        if testo.strip():
+            send("Usa i pulsanti in basso 👇 o /aiuto", MENU)
+        return
+    multi = len(righe) > 1
+    if multi:
+        _BUFFER = []
+    for r in righe:
+        try:
+            comando(r, cfg, st, pf_all)
+        except Exception as e:
+            log.exception("comando %s", r)
+            send(f"❌ Errore in {r}: {str(e)[:100]}")
+    if multi:
+        risposte, _BUFFER = _BUFFER, None
+        testo = "\n".join(risposte)
+        for i in range(0, len(testo), 3800):
+            send(testo[i:i + 3800])
+
+
+def elabora_coda(cfg, st, pf_all, attesa=0):
+    """Elabora i messaggi arrivati; aspetta al massimo `attesa` secondi il primo."""
+    while True:
+        try:
+            u = CODA.get(timeout=attesa) if attesa else CODA.get_nowait()
+        except queue.Empty:
+            return
+        attesa = 0
+        try:
+            elabora(u, cfg, st, pf_all)
+        except Exception:
+            log.exception("elabora")
+        salva_stato(st)
+
+
+_ULTIMO_STATO = ""
+
+
+def salva_stato(st):
+    """Scrive su disco solo se qualcosa è cambiato."""
+    global _ULTIMO_STATO
+    ora = json.dumps(st)
+    if ora != _ULTIMO_STATO:
         save_json(STATE_FILE, st)
+        _ULTIMO_STATO = ora
 
 
 # ================================================================= main
@@ -1666,14 +2493,17 @@ def main():
     st["avvio"] = time.time()
     log.info("Bot avviato")
     send(f"🟢 <b>Bot avviato</b> · versione {VERSIONE}\nUsa i pulsanti in basso 👇", MENU)
-    ultimo = 0.0
+    threading.Thread(target=ricevitore, args=(st.get("offset", 0),), daemon=True).start()
+    ultimo = ultimo_fx = 0.0
     partenza = time.time()
     while True:
-        try:
-            leggi_comandi(cfg, st, pf_all)
-        except Exception as e:
-            log.warning("getUpdates: %s", e)
-            time.sleep(10)
+        elabora_coda(cfg, st, pf_all, attesa=2)
+        if time.time() - ultimo_fx >= cfg["forex"]["intervallo_minuti"] * 60:
+            ultimo_fx = time.time()
+            try:
+                fx_controlla(cfg, st, pf_all)
+            except Exception:
+                log.exception("forex")
         if time.time() - ultimo >= cfg["intervallo_minuti"] * 60:
             ultimo = time.time()
             try:
@@ -1688,7 +2518,7 @@ def main():
             log.exception("riepilogo/chiusura/aggiornamenti")
         if os.path.exists(FLAG_PROVA) and time.time() - partenza > 120:
             os.remove(FLAG_PROVA)  # la nuova versione gira da 2 minuti: ok
-        save_json(STATE_FILE, st)
+        salva_stato(st)
 
 
 if __name__ == "__main__":
