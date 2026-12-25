@@ -8,6 +8,7 @@ Fonti dati (gratuite, senza chiavi):
 
 Tutto il trading è SIMULATO: il bot non compra e non vende nulla di reale.
 """
+import html
 import json
 import logging
 import os
@@ -27,8 +28,8 @@ try:
 except Exception:
     TZ = None
 
-VERSIONE = "8.2"
-NOVITA = "Forex: con ✋ Apri tu scegli coppia e direzione, e il report separa i risultati per origine"
+VERSIONE = "8.3"
+NOVITA = "L'analisi del mattino arriva qui su Telegram, con i pulsanti per provarla"
 REPO_RAW = "https://raw.githubusercontent.com/ReTucano/trading-alert-bot/main"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -1178,6 +1179,83 @@ def forse_riepilogo(cfg, st, pf_all):
         send(riepilogo(cfg, pf_all), _kb([[("💼 Portafoglio", "pf|man"), ("📊 Report", "menu|report")]]))
 
 
+# ================================================================= analisi del mattino (da Google Doc)
+def analisi_leggi(cfg):
+    """Ritorna (data, testo, [(simbolo, lato), ...]) dall'ultima analisi pubblicata, o None se non è completa."""
+    r = requests.get(f"https://docs.google.com/document/d/{cfg['analisi_doc']}/export",
+                     params={"format": "txt", "t": int(time.time())}, timeout=30, headers=UA)
+    r.raise_for_status()
+    m = re.search(r"===ANALISI (\d{4}-\d\d-\d\d)===\s*(.*?)\s*===FINE===",
+                  r.content.decode("utf-8-sig", "replace").replace("\r", ""), re.S)
+    if not m:
+        return None
+    righe, prev = [], []
+    for riga in m.group(2).split("\n"):
+        q = [x.strip() for x in riga.split("|")]
+        if q[0] == "PREVISIONE" and len(q) >= 4:
+            sym, lato = q[1].upper().replace("/", ""), 1 if q[2].upper() == "SALE" else -1
+            righe.append(f"{'📈' if lato > 0 else '📉'} <b>{html.escape(q[1])} {'sale' if lato > 0 else 'scende'}</b>: "
+                         f"{html.escape(' '.join(q[3:]))}")
+            prev.append((sym, lato))
+        elif riga.strip() and riga.strip() == riga.strip().upper() and len(riga.strip()) < 40 and riga.strip()[0].isalpha():
+            righe.append(f"<b>{html.escape(riga.strip().capitalize())}</b>")
+        else:
+            righe.append(html.escape(riga.rstrip()))
+    return m.group(1), re.sub(r"\n{3,}", "\n\n", "\n".join(righe))[:3500], prev
+
+
+def analisi_invia(a, cfg):
+    data, testo, prev = a
+    kb = []
+    for sym, lato in prev[:4]:
+        if sym in cfg["forex"]["coppie"]:
+            kb.append([(f"✋ Prova: {fx_nome(sym)} {'sale' if lato > 0 else 'scende'}", f"fn|{sym}|{lato}")])
+        elif lato > 0 and sym in cfg["lista"]:
+            kb.append([(f"🔍 Apri la scheda di {sym}", f"x|{sym}")])
+    g = datetime.strptime(data, "%Y-%m-%d").strftime("%d/%m")
+    send(f"🌅 <b>Analisi mercati · {g}</b>\n\n{testo}\n\n<i>Ipotesi da provare con soldi finti.</i>",
+         _kb(kb + [[("💱 Forex", "fh|")]]))
+
+
+def forse_analisi(cfg, st):
+    """Ogni 10 minuti guarda se c'è un'analisi nuova e la manda una volta sola."""
+    if not cfg.get("analisi_doc") or time.time() - st.get("t_analisi", 0) < 600:
+        return
+    st["t_analisi"] = time.time()
+    try:
+        a = analisi_leggi(cfg)
+    except Exception as e:
+        log.warning("analisi: %s", e)
+        return
+    if a and a[0] > st.get("analisi_del", ""):
+        st["analisi_del"] = a[0]
+        analisi_invia(a, cfg)
+
+
+def cmd_analisi(testo, cfg, st):
+    m = re.search(r"docs\.google\.com/document/(?:u/\d+/)?d/([\w-]{20,})", testo)
+    if m:
+        vecchio, cfg["analisi_doc"] = cfg.get("analisi_doc"), m.group(1)
+    if not cfg.get("analisi_doc"):
+        send("🌅 Non è ancora collegata. Incolla qui il link del documento con le analisi.")
+        return
+    try:
+        a = analisi_leggi(cfg)
+    except Exception as e:
+        a = None
+        log.warning("analisi: %s", e)
+    if not a:
+        if m:
+            cfg["analisi_doc"] = vecchio
+        send("❌ Non riesco a leggere l'analisi" + (": controlla che il link sia quello giusto." if m else ", riprova più tardi."))
+        return
+    if m:
+        save_json(CONFIG_FILE, cfg)
+        send("✅ <b>Analisi collegata</b>\nD'ora in poi ti arriva qui ogni mattina. Ecco l'ultima:")
+    st["analisi_del"] = a[0]
+    analisi_invia(a, cfg)
+
+
 # ================================================================= aggiornamento da GitHub
 FLAG_PROVA = os.path.join(BASE, ".in_prova")
 
@@ -1701,7 +1779,7 @@ def fx_home(cfg, st, pf_all):
     if not fx_aperto(now()):
         testo += "\n🌙 Mercato valute chiuso adesso."
     kb = [[(f"🔍 {fx_nome(c)}", f"fp|{c}") for c in list(conto["pos"])[i:i + 3]] for i in range(0, len(conto["pos"]), 3)]
-    kb += [[("✋ Apri tu", "fm|")], [("📡 Coppie", "fd|"), ("📚 Strategie", "ft|")], [("📊 Report", "fr|"), ("📈 Grafico", "fg|")],
+    kb += [[("✋ Apri tu", "fm|"), ("🌅 Analisi", "an|")], [("📡 Coppie", "fd|"), ("📚 Strategie", "ft|")], [("📊 Report", "fr|"), ("📈 Grafico", "fg|")],
            [("⚙️ Rischio", "fi|"), ("🔄 Aggiorna", "fh|")]]
     return testo, _kb(kb)
 
@@ -2036,7 +2114,8 @@ def fx_callback(parti, cq, cfg, st, pf_all):
         return
     answer_cb(cq["id"])
     if tipo == "fn":
-        edit(mid, *fx_scelta_tua(arg, int(parti[2]), cfg, st, pf_all))
+        vista = fx_scelta_tua(arg, int(parti[2]), cfg, st, pf_all)
+        edit(mid, *vista) if cq["message"].get("text") else send(*vista)
         return
     if tipo == "fg":
         png = fx_grafico(cfg, pf_all)
@@ -2068,6 +2147,7 @@ Usa i pulsanti in basso 👇 oppure i comandi.
 
 <b>Forex</b> (soldi finti, conto separato)
 /forex – conto, obiettivo, segnali, strategie
+/analisi – l'ultima analisi dei mercati
 /fxreset – ricomincia il conto Forex
 
 <b>Simulatore</b> (soldi finti, costi eToro)
@@ -2126,6 +2206,8 @@ def comando(testo, cfg, st, pf_all):
         send(msg_prezzi(cfg), tastiera_prezzi(cfg))
     elif cmd in ("/forex", "/fx"):
         send(*fx_home(cfg, st, pf_all))
+    elif cmd == "/analisi":
+        cmd_analisi(testo, cfg, st)
     elif cmd == "/fxreset":
         pf_all["fx"] = {k: fx_conto(cfg) for k in FX_NOMI}
         save_json(PF_FILE, pf_all)
@@ -2343,6 +2425,8 @@ def tastiera_livelli(sym, p):
 def callback(cq, cfg, st, pf_all):
     data = cq.get("data", "")
     mid = cq["message"]["message_id"]
+    if (cq["message"].get("text") or "").startswith("🌅"):
+        cq["message"]["text"] = ""  # l'analisi resta leggibile: le risposte arrivano in un messaggio nuovo
     parti = data.split("|")
     tipo = parti[0]
     try:
@@ -2374,6 +2458,9 @@ def callback(cq, cfg, st, pf_all):
         elif tipo == "no":
             answer_cb(cq["id"], "Annullato")
             annulla_ordine(parti[1], mid, st)
+        elif tipo == "an":
+            answer_cb(cq["id"])
+            cmd_analisi("", cfg, st)
         elif tipo in ("fh", "fp", "fr", "fd", "ft", "fa", "fi", "fl", "fe", "fg", "fs", "fc", "fm", "fn"):
             fx_callback(parti, cq, cfg, st, pf_all)
         elif tipo == "st":  # menu stop/target
@@ -2472,6 +2559,9 @@ def elabora(u, cfg, st, pf_all):
         except ValueError as e:
             send(f"❌ {e}")
         return
+    if "docs.google.com/document/" in testo and not testo.strip().startswith("/"):
+        cmd_analisi(testo, cfg, st)
+        return
     righe = [r.strip() for r in testo.splitlines()
              if r.strip().startswith("/") or r.strip() in MENU_TESTI]
     if not righe:
@@ -2554,6 +2644,7 @@ def main():
         try:
             forse_riepilogo(cfg, st, pf_all)
             forse_chiusura(cfg, st, pf_all)
+            forse_analisi(cfg, st)
             controlla_aggiornamenti(st)
         except Exception:
             log.exception("riepilogo/chiusura/aggiornamenti")
