@@ -27,8 +27,8 @@ try:
 except Exception:
     TZ = None
 
-VERSIONE = "8.1"
-NOVITA = "Tolti gli avvisi ipercomprato/ipervenduto: ricevi solo messaggi che ti dicono cosa puoi fare"
+VERSIONE = "8.2"
+NOVITA = "Forex: con ✋ Apri tu scegli coppia e direzione, e il report separa i risultati per origine"
 REPO_RAW = "https://raw.githubusercontent.com/ReTucano/trading-alert-bot/main"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -1433,6 +1433,8 @@ FX_STRAT = {
               "regola": "Quando il mercato è senza direzione (ADX sotto 25) e il prezzo rientra nelle bande di "
                         "Bollinger, punta sul ritorno verso la media. Stop a 1,5 ATR, target a 3 ATR, "
                         "chiude la sera alle 21."}}
+# operazioni aperte dall'utente (per esempio dopo aver letto un'analisi): non generano segnali
+FX_TUTTE = {**FX_STRAT, "mia": {"nome": "Scelta tua", "stop": 3.0, "target": 6.0, "ore": 120}}
 FX_NOMI = {"man": "Tu", "brk": "Auto: Breakout 24 ore", "bande": "Auto: Rientro nelle bande"}
 FX_PROVA = ["              Breakout    Bande", "Operazioni         119       89",
             "Vincenti           47%      42%", "Totale 10 mesi  +133 €     +3 €",
@@ -1594,7 +1596,7 @@ def fx_conti(cfg, pf_all):
 
 def fx_piano(c, lato, strat, atr, prezzo, margine, cfg):
     """Calcola ingresso, stop, target e quanto si vince o perde in euro."""
-    i, s = FX_COPPIE[c], FX_STRAT[strat]
+    i, s = FX_COPPIE[c], FX_TUTTE[strat]
     leva = min(cfg["forex"]["leva"], i["leva"])
     mezzo = i["spread"] * i["pip"] / 2
     ent = prezzo + lato * mezzo
@@ -1650,8 +1652,9 @@ def fx_msg_segnale(s, cfg, conto):
     t = [f"{'Metti':>6} {'se perdi':>10} {'se vinci':>10}"]
     for m in cfg["forex"]["importi"]:
         t.append(f"{m:>4} € {fmt_eur(base['perdita'] * m / 100, True):>10} {fmt_eur(base['guadagno'] * m / 100, True):>10}")
-    testo = (f"📢 <b>SEGNALE · {fx_verso(lato)} {fx_nome(c)}</b>\n<i>{verso}</i>\n"
-             f"🤖 {FX_STRAT[s['strat']]['nome']}: {s['motivo']}\n" + pre(r) + "\n" + pre(t) +
+    mia = s["strat"] == "mia"
+    testo = (f"{'✋ <b>SCELTA TUA' if mia else '📢 <b>SEGNALE'} · {fx_verso(lato)} {fx_nome(c)}</b>\n<i>{verso}</i>\n" +
+             ("" if mia else f"🤖 {FX_STRAT[s['strat']]['nome']}: {s['motivo']}\n") + pre(r) + "\n" + pre(t) +
              f"\nLeva 1:{base['leva']} · valido 1 ora · soldi finti\n<b>Quanto ci metti?</b> "
              f"(liberi {fmt_eur(conto['cassa'])})")
     kb = _kb([[(f"{m} €", f"fs|{s['id']}|{m}") for m in cfg["forex"]["importi"]],
@@ -1698,7 +1701,7 @@ def fx_home(cfg, st, pf_all):
     if not fx_aperto(now()):
         testo += "\n🌙 Mercato valute chiuso adesso."
     kb = [[(f"🔍 {fx_nome(c)}", f"fp|{c}") for c in list(conto["pos"])[i:i + 3]] for i in range(0, len(conto["pos"]), 3)]
-    kb += [[("📡 Coppie", "fd|"), ("📚 Strategie", "ft|")], [("📊 Report", "fr|"), ("📈 Grafico", "fg|")],
+    kb += [[("✋ Apri tu", "fm|")], [("📡 Coppie", "fd|"), ("📚 Strategie", "ft|")], [("📊 Report", "fr|"), ("📈 Grafico", "fg|")],
            [("⚙️ Rischio", "fi|"), ("🔄 Aggiorna", "fh|")]]
     return testo, _kb(kb)
 
@@ -1716,7 +1719,7 @@ def fx_msg_posizione(c, cfg, pf_all):
     r += [f"Stop       {fx_p(c, p['stop']):>12}  {fmt_eur(p['perdita'], True)}",
           f"Target     {fx_p(c, p['target']):>12}  {fmt_eur(p['guadagno'], True)}"]
     return (f"{fx_verso(p['lato'])} · <b>{fx_nome(c)}</b> (soldi finti)\n" + pre(r) +
-            f"\n🤖 {FX_STRAT[p['strat']]['nome']}\nSi chiude da sola a stop, target o fine tempo.",
+            f"\n🤖 {FX_TUTTE[p['strat']]['nome']}\nSi chiude da sola a stop, target o fine tempo.",
             _kb([[("🔴 Chiudi adesso", f"fc|{c}")], [("🔄 Aggiorna", f"fp|{c}"), ("💱 Forex", "fh|")]]))
 
 
@@ -1735,6 +1738,11 @@ def fx_msg_report(cfg, pf_all):
     ult = [f"{'✅' if x['pnl'] >= 0 else '❌'}{'▲' if x['lato'] > 0 else '▼'} {fx_nome(x['c'])} "
            f"{fmt_eur(x['pnl'], True):>9} {x['motivo']}" for x in fx["man"]["storico"][-8:][::-1]]
     if ult:
+        orig = {}
+        for x in fx["man"]["storico"]:
+            orig.setdefault(x["strat"], []).append(x["pnl"])
+        out.append("\n<b>Da dove arrivano i tuoi risultati</b>\n" + pre(
+            [f"{FX_TUTTE[k]['nome'][:20]:<20} {len(v):>2} op {fmt_eur(sum(v), True):>10}" for k, v in orig.items()]))
         out.append("\n<b>Le tue ultime operazioni</b>\n" + pre(ult))
     out.append(f"\nI conti automatici mettono {fmt_eur(cfg['forex']['importo_auto'])} su ogni segnale. "
                "Il cambio iniziale in dollari è già nei costi.")
@@ -1775,6 +1783,34 @@ def fx_msg_coppie(cfg, st):
     return ("📡 <b>Coppie seguite</b>\n" + pre(r) + "\nOgni coppia dà segnali dopo 26 ore di prezzi raccolti. "
             "I segnali arrivano dal lunedì al venerdì, tra le 8 e le 19 (venerdì fino alle 17).",
             _kb([[("🔄 Aggiorna", "fd|"), ("💱 Forex", "fh|")]]))
+
+
+def fx_msg_apri(c, cfg, st):
+    if not c:
+        cc = cfg["forex"]["coppie"]
+        return ("✋ <b>Apri tu un'operazione</b> (soldi finti)\nScegli la coppia.",
+                _kb([[(fx_nome(x), f"fm|{x}") for x in cc[i:i + 3]] for i in range(0, len(cc), 3)] + [[("💱 Forex", "fh|")]]))
+    a, b = c[:3], c[3:]
+    return (f"✋ <b>{fx_nome(c)}</b>\nCosa pensi che succeda?\n📈 Sale = {a} si rafforza su {b}\n"
+            f"📉 Scende = {a} si indebolisce su {b}",
+            _kb([[("📈 Sale", f"fn|{c}|1"), ("📉 Scende", f"fn|{c}|-1")], [("⬅️ Coppie", "fm|")]]))
+
+
+def fx_scelta_tua(c, lato, cfg, st, pf_all):
+    """Prepara un'operazione scelta dall'utente, con stop e target calcolati come per i segnali."""
+    if not fx_aperto(now()):
+        raise ValueError("il mercato delle valute è chiuso adesso")
+    b = st.get("fx_barre", {}).get(c, [])[:-1]
+    if len(b) < 21:
+        raise ValueError(f"su {fx_nome(c)} ho solo {len(b)} ore di prezzi: ne servono 21 per calcolare lo stop")
+    pr = fx_prezzi([c])
+    if c not in pr:
+        raise ValueError("prezzo non disponibile in questo momento, riprova")
+    st["n_segnale"] = st.get("n_segnale", 0) + 1
+    s = {"id": str(st["n_segnale"]), "c": c, "strat": "mia", "lato": lato, "motivo": "", "t": time.time(),
+         "atr": fx_indicatori(b)["atr"], "prezzo": pr[c]}
+    st.setdefault("fx_segnali", {})[s["id"]] = s
+    return fx_msg_segnale(s, cfg, fx_conti(cfg, pf_all)["man"])
 
 
 def fx_grafico(cfg, pf_all):
@@ -1885,7 +1921,7 @@ def fx_uscita(c, p, prezzo, n, cfg):
         return "weekend"
     if n.hour >= 21 and (cfg["forex"]["chiusura_sera"] or p["strat"] == "bande"):
         return "sera"
-    if time.time() - p["t"] >= 48 * 3600:
+    if time.time() - p["t"] >= FX_TUTTE[p["strat"]].get("ore", 48) * 3600:
         return "tempo"
     return None
 
@@ -1999,6 +2035,9 @@ def fx_callback(parti, cq, cfg, st, pf_all):
         fx_chiedi_chiudi(arg, cfg, st, pf_all, mid)
         return
     answer_cb(cq["id"])
+    if tipo == "fn":
+        edit(mid, *fx_scelta_tua(arg, int(parti[2]), cfg, st, pf_all))
+        return
     if tipo == "fg":
         png = fx_grafico(cfg, pf_all)
         if png:
@@ -2016,7 +2055,7 @@ def fx_callback(parti, cq, cfg, st, pf_all):
     if tipo in ("fa", "fl", "fe"):
         save_json(CONFIG_FILE, cfg)
     vista = {"fh": lambda: fx_home(cfg, st, pf_all), "fp": lambda: fx_msg_posizione(arg, cfg, pf_all),
-             "fr": lambda: fx_msg_report(cfg, pf_all), "fd": lambda: fx_msg_coppie(cfg, st),
+             "fr": lambda: fx_msg_report(cfg, pf_all), "fm": lambda: fx_msg_apri(arg, cfg, st), "fd": lambda: fx_msg_coppie(cfg, st),
              "ft": lambda: fx_msg_strategie(cfg), "fa": lambda: fx_msg_strategie(cfg),
              "fi": lambda: fx_msg_rischio(cfg), "fl": lambda: fx_msg_rischio(cfg),
              "fe": lambda: fx_msg_rischio(cfg)}[tipo]()
@@ -2335,7 +2374,7 @@ def callback(cq, cfg, st, pf_all):
         elif tipo == "no":
             answer_cb(cq["id"], "Annullato")
             annulla_ordine(parti[1], mid, st)
-        elif tipo in ("fh", "fp", "fr", "fd", "ft", "fa", "fi", "fl", "fe", "fg", "fs", "fc"):
+        elif tipo in ("fh", "fp", "fr", "fd", "ft", "fa", "fi", "fl", "fe", "fg", "fs", "fc", "fm", "fn"):
             fx_callback(parti, cq, cfg, st, pf_all)
         elif tipo == "st":  # menu stop/target
             sym = parti[1]
