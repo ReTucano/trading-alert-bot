@@ -25,11 +25,12 @@ from dotenv import load_dotenv
 try:
     from zoneinfo import ZoneInfo
     TZ = ZoneInfo("Europe/Rome")
+    TZ_NY = ZoneInfo("America/New_York")
 except Exception:
-    TZ = None
+    TZ = TZ_NY = None
 
-VERSIONE = "8.3"
-NOVITA = "L'analisi del mattino arriva qui su Telegram, con i pulsanti per provarla"
+VERSIONE = "8.4"
+NOVITA = "Nuova strategia: Crolli in apertura, con il giudizio sulle notizie"
 REPO_RAW = "https://raw.githubusercontent.com/ReTucano/trading-alert-bot/main"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -69,6 +70,11 @@ DEFAULT_CONFIG = {
               "coppie": ["EURUSD", "GBPUSD", "USDJPY", "USDCAD", "AUDUSD", "EURJPY"], "importi": [50, 100, 200],
               "importo_auto": 100.0, "avvisi": ["brk"], "chiusura_sera": False, "notte_pct": 0.008,
               "intervallo_minuti": 2},
+    # crolli in apertura: azioni USA che aprono molto sotto la chiusura precedente
+    "crolli": {"attivo": True, "soglia": -4.0, "importo": 100.0, "costo_basso_pct": 0.10,
+               "titoli": ["NASDAQ:AAPL", "NASDAQ:MSFT", "NASDAQ:NVDA", "NASDAQ:AMZN", "NASDAQ:META",
+                          "NASDAQ:GOOGL", "NASDAQ:TSLA", "NASDAQ:AMD", "NASDAQ:NFLX", "NASDAQ:AVGO",
+                          "NASDAQ:PLTR", "NASDAQ:COIN", "NASDAQ:MU", "NYSE:ORCL", "NASDAQ:SPCX", "NASDAQ:ANT"]},
     "lista": {
         "BTC": {"tipo": "crypto", "sopra": None, "sotto": None},
         "ETH": {"tipo": "crypto", "sopra": None, "sotto": None},
@@ -811,7 +817,7 @@ def msg_strategie(cfg):
              f"(Milano {g['milano']}, USA {g['usa']}, crypto {g['crypto']})")
     kb = _kb([[("🔕 Spegni notifiche" if sim["notifica_segnali"] else "🔔 Accendi notifiche", "sig|toggle"),
                ("🔔 Chiusura giornaliera", "gio|menu")],
-              [(STRATEGIE[k]["nome"], f"pf|{k}") for k in STRATEGIE]])
+              [(STRATEGIE[k]["nome"], f"pf|{k}") for k in STRATEGIE], [("📉 Crolli in apertura", "cr|")]])
     return "\n".join(r), kb
 
 
@@ -1180,13 +1186,17 @@ def forse_riepilogo(cfg, st, pf_all):
 
 
 # ================================================================= analisi del mattino (da Google Doc)
-def analisi_leggi(cfg):
-    """Ritorna (data, testo, [(simbolo, lato), ...]) dall'ultima analisi pubblicata, o None se non è completa."""
+def documento(cfg):
+    """Testo del Google Doc in cui Claude scrive analisi e giudizi."""
     r = requests.get(f"https://docs.google.com/document/d/{cfg['analisi_doc']}/export",
                      params={"format": "txt", "t": int(time.time())}, timeout=30, headers=UA)
     r.raise_for_status()
-    m = re.search(r"===ANALISI (\d{4}-\d\d-\d\d)===\s*(.*?)\s*===FINE===",
-                  r.content.decode("utf-8-sig", "replace").replace("\r", ""), re.S)
+    return r.content.decode("utf-8-sig", "replace").replace("\r", "")
+
+
+def analisi_leggi(cfg):
+    """Ritorna (data, testo, [(simbolo, lato), ...]) dall'ultima analisi pubblicata, o None se non è completa."""
+    m = re.search(r"===ANALISI (\d{4}-\d\d-\d\d)===\s*(.*?)\s*===FINE===", documento(cfg), re.S)
     if not m:
         return None
     righe, prev = [], []
@@ -1254,6 +1264,143 @@ def cmd_analisi(testo, cfg, st):
         send("✅ <b>Analisi collegata</b>\nD'ora in poi ti arriva qui ogni mattina. Ecco l'ultima:")
     st["analisi_del"] = a[0]
     analisi_invia(a, cfg)
+
+
+# ================================================================= crolli in apertura (simulato)
+CR_VOCI = {"ESAGERATO": "esagerato", "GIUSTIFICATO": "giustificato", "": "non noto"}
+
+
+def cr_giudizi(cfg, oggi):
+    """{titolo: (ESAGERATO|GIUSTIFICATO, motivo)} scritti da Claude per oggi; None se non ci sono ancora."""
+    if not cfg.get("analisi_doc"):
+        return None
+    m = re.search(rf"===CROLLI {oggi}===\s*(.*?)\s*===FINECROLLI===", documento(cfg), re.S)
+    if not m:
+        return None
+    out = {}
+    for riga in m.group(1).split("\n"):
+        q = [x.strip() for x in riga.split("|")]
+        if q[0] == "GIUDIZIO" and len(q) >= 4 and q[2].upper() in ("ESAGERATO", "GIUSTIFICATO"):
+            out[q[1].upper()] = (q[2].upper(), " ".join(q[3:])[:400])
+    return out
+
+
+def cr_prezzi(titoli):
+    """{ticker: (apertura, prezzo, chiusura precedente)}"""
+    out = {}
+    r = requests.post("https://scanner.tradingview.com/global/scan", timeout=20, headers=TV_HEADERS,
+                      data=json.dumps({"symbols": {"tickers": titoli, "query": {"types": []}},
+                                       "columns": ["open", "close", "change"]}))
+    r.raise_for_status()
+    for x in r.json().get("data") or []:
+        o, c, ch = (x.get("d") or [None] * 3)[:3]
+        if o and c and ch is not None and ch > -99:
+            out[x["s"]] = (o, c, c / (1 + ch / 100))
+    return out
+
+
+def cr_chiudi(x, prezzo, cfg):
+    """Calcola il risultato con i costi eToro e con un broker quasi senza commissioni."""
+    d = {"prezzo": x["entrata"], "valuta": "$", "classe": "azione"}
+    imp = x["importo"]
+    fx_ora, qta = eurusd(), _costi_acquisto(imp, d, cfg)[0]
+    x.update(uscita=prezzo, chiusa=time.time(), lordo=(prezzo / x["entrata"] - 1) * 100,
+             etoro=_ricavo_vendita(qta, {**d, "prezzo": prezzo}, cfg)[0] - imp,
+             basso=imp * (prezzo / x["entrata"] * x["fx"] / fx_ora - 1) - imp * cfg["crolli"]["costo_basso_pct"] / 100)
+
+
+def cr_segnale(x, cfg):
+    nome = x["tv"].split(":")[1]
+    x["avvisato"] = True
+    r = [f"Ieri ha chiuso {fmt(x['prec']):>10} $", f"Oggi ha aperto {fmt(x['apertura']):>10} $  {freccia(x['gap'], 1)}",
+         f"Adesso         {fmt(x['entrata']):>10} $"]
+    fine = "La sera si chiude tutto alle " + cfg["giornaliero"]["usa"] + "." if cfg["giornaliero"].get("attivo") else \
+        "⚠️ La chiusura giornaliera è spenta: se compri, ricordati di vendere stasera."
+    send(f"📢 <b>SEGNALE · 🟢 COMPRA {nome}</b>\n📉 È crollato in apertura e il calo sembra <b>esagerato</b>.\n" + pre(r) +
+         f"\n📰 {html.escape(x['motivo'])}\n\n{fine} Soldi finti.",
+         _kb([[(f"🟢 {i} €", f"cb|{x['tv']}|{i}") for i in (50, 100, 200)], [("🚫 Ignora", "cn|")]]))
+
+
+def cr_controlla(cfg, st, pf_all):
+    f = cfg["crolli"]
+    if not f["attivo"] or TZ_NY is None:
+        return
+    n = datetime.fromtimestamp(time.time(), TZ_NY)
+    ora, oggi = n.hour * 60 + n.minute, n.strftime("%Y-%m-%d")
+    casi = pf_all.setdefault("crolli", [])
+    aperti = [x for x in casi if "uscita" not in x]
+    s = st.setdefault("crolli", {})
+    # chiusura: 10 minuti prima della fine della borsa USA, o appena possibile se il bot era spento
+    da_chiudere = [x for x in aperti if x["giorno"] < oggi or ora >= 15 * 60 + 50]
+    if da_chiudere:
+        pr = cr_prezzi([x["tv"] for x in da_chiudere])
+        for x in da_chiudere:
+            if x["tv"] in pr:
+                cr_chiudi(x, pr[x["tv"]][1], cfg)
+                if x.get("avvisato"):
+                    send(f"🔔 <b>{x['tv'].split(':')[1]}</b> · com'è finito il segnale di oggi\n" + pre(
+                        [f"Dall'ingresso    {freccia(x['lordo']):>9}", f"Con costi eToro {fmt_eur(x['etoro'], True):>10}",
+                         f"Con costi bassi {fmt_eur(x['basso'], True):>10}"]) + "\nConto automatico, 100 € finti.",
+                        _kb([[("📉 Tutti i risultati", "cr|")]]))
+        save_json(PF_FILE, pf_all)
+    if n.weekday() > 4:
+        return
+    # prima dell'apertura: memorizza l'apertura di ieri, per riconoscere quando arriva quella di oggi
+    if 8 * 60 <= ora < 9 * 60 + 28:
+        if s.get("giorno") != oggi:
+            s.update(giorno=oggi, ieri={k: v[0] for k, v in cr_prezzi(f["titoli"]).items()}, visti=[])
+        return
+    if s.get("giorno") != oggi or not 9 * 60 + 32 <= ora <= 11 * 60:
+        return
+    nuovi = [t for t in f["titoli"] if t in s["ieri"] and t not in s["visti"]]
+    if nuovi and ora <= 10 * 60 + 30:
+        for t, (ap, prezzo, prec) in cr_prezzi(nuovi).items():
+            if ap == s["ieri"][t]:
+                continue  # è ancora il prezzo di ieri
+            s["visti"].append(t)
+            gap = (ap / prec - 1) * 100
+            if -40 < gap <= f["soglia"]:
+                casi.append({"tv": t, "giorno": oggi, "gap": gap, "apertura": ap, "prec": prec, "entrata": prezzo,
+                             "fx": eurusd(), "importo": f["importo"], "t": time.time(), "giudizio": "", "motivo": ""})
+                s["t_giudizi"] = 0
+        save_json(PF_FILE, pf_all)
+    # giudizio sulle notizie: se è in ritardo riprova ogni 3 minuti fino alle 11 di New York
+    attesa = [x for x in casi if x["giorno"] == oggi and "uscita" not in x and not x["giudizio"]]
+    if attesa and time.time() - s.get("t_giudizi", 0) >= 180:
+        s["t_giudizi"] = time.time()
+        g = cr_giudizi(cfg, oggi) or {}
+        for x in attesa:
+            v = g.get(x["tv"].split(":")[1])
+            if v:
+                x["giudizio"], x["motivo"] = v
+                if v[0] == "ESAGERATO":
+                    cr_segnale(x, cfg)
+        save_json(PF_FILE, pf_all)
+
+
+def cr_msg(cfg, st, pf_all):
+    f, casi = cfg["crolli"], pf_all.get("crolli", [])
+    out = ["📉 <b>Crolli in apertura</b>\nSe un'azione USA apre a " + fmt(f["soglia"], 0) +
+           "% o peggio, a volte in giornata recupera. Prima dell'apertura Claude legge le notizie e dice se il calo è "
+           "esagerato o giustificato. <b>Ti avviso solo se è esagerato.</b>"]
+    chiusi = [x for x in casi if "uscita" in x]
+    r = [f"{'':14}{'casi':>5}{'eToro':>9}{'bassi':>9}"]
+    for nome, q in (("Tutti", chiusi), ("Esagerati", [x for x in chiusi if x["giudizio"] == "ESAGERATO"]),
+                    ("Giustificati", [x for x in chiusi if x["giudizio"] == "GIUSTIFICATO"])):
+        r.append(f"{nome:<14}{len(q):>5}{fmt(sum(x['etoro'] for x in q), 2):>9}{fmt(sum(x['basso'] for x in q), 2):>9}")
+    out.append("\n<b>Risultati in € (100 € finti per caso)</b>\n" + pre(r) +
+               "\n<i>eToro = con le sue commissioni. Bassi = con un broker quasi gratis.</i>")
+    if len(chiusi) < 30:
+        out.append(f"Con meno di 30 casi è presto per giudicare ({len(chiusi)} finora).")
+    ult = [f"{x['giorno'][8:]}/{x['giorno'][5:7]} {x['tv'].split(':')[1]:<5} {fmt(x['gap'], 1):>5}% "
+           f"{freccia(x['lordo'], 1) if 'uscita' in x else 'aperto':<7} {CR_VOCI[x['giudizio']]}" for x in casi[-6:][::-1]]
+    if ult:
+        out.append("\n<b>Ultimi casi</b>\n" + pre(ult))
+    if not cfg.get("analisi_doc"):
+        out.append("\n⚠️ Manca il collegamento con le analisi: senza, non ricevi segnali. Incolla qui il link del documento.")
+    out.append("\n<b>Prova su dati veri</b> (10 titoli, 3 anni, senza leggere le notizie): 96 casi, +0,9% in media, "
+               "ma solo +0,4% nel 2026. I costi eToro su 100 € sono circa il 3,4%.")
+    return "\n".join(out), _kb([[("🔕 Spegni" if f["attivo"] else "🔔 Accendi", "ct|"), ("📢 Strategie", "cs|")]])
 
 
 # ================================================================= aggiornamento da GitHub
@@ -1348,7 +1495,7 @@ def ack_subito(u):
         answer_cb(cq["id"], f"Ordine #{oid} ricevuto")
         edit(cq["message"]["message_id"], f"⏳ <b>ORDINE #{oid} RICEVUTO</b>\nLo sto eseguendo, non serve ripremere.")
         _CB_RISPOSTI.add(cq["id"])
-    elif parti[0] in ("b", "s", "fs", "fc"):
+    elif parti[0] in ("b", "s", "fs", "fc", "cb"):
         answer_cb(cq["id"], "Ricevuto, preparo l'ordine…")
         _CB_RISPOSTI.add(cq["id"])
     return True
@@ -2148,6 +2295,7 @@ Usa i pulsanti in basso 👇 oppure i comandi.
 <b>Forex</b> (soldi finti, conto separato)
 /forex – conto, obiettivo, segnali, strategie
 /analisi – l'ultima analisi dei mercati
+/crolli – azioni USA crollate in apertura
 /fxreset – ricomincia il conto Forex
 
 <b>Simulatore</b> (soldi finti, costi eToro)
@@ -2206,6 +2354,8 @@ def comando(testo, cfg, st, pf_all):
         send(msg_prezzi(cfg), tastiera_prezzi(cfg))
     elif cmd in ("/forex", "/fx"):
         send(*fx_home(cfg, st, pf_all))
+    elif cmd == "/crolli":
+        send(*cr_msg(cfg, st, pf_all))
     elif cmd == "/analisi":
         cmd_analisi(testo, cfg, st)
     elif cmd == "/fxreset":
@@ -2249,10 +2399,10 @@ def comando(testo, cfg, st, pf_all):
     elif cmd == "/reset":
         if a and a[0].lower() == "conferma":
             cap = cfg["simulatore"]["capitale"]
-            prezzi, forex = pf_all.get("prezzi", {}), pf_all.get("fx", {})
+            prezzi, forex, crolli = pf_all.get("prezzi", {}), pf_all.get("fx", {}), pf_all.get("crolli", [])
             pf_all.clear()
             pf_all.update({k: nuovo_pf(cap) for k in NOMI_PF})
-            pf_all["prezzi"], pf_all["fx"] = prezzi, forex
+            pf_all["prezzi"], pf_all["fx"], pf_all["crolli"] = prezzi, forex, crolli
             save_json(PF_FILE, pf_all)
             send(f"🔄 Simulazione ricominciata: {fmt_eur(cap)} per ogni portafoglio.")
         else:
@@ -2458,6 +2608,23 @@ def callback(cq, cfg, st, pf_all):
         elif tipo == "no":
             answer_cb(cq["id"], "Annullato")
             annulla_ordine(parti[1], mid, st)
+        elif tipo in ("cr", "ct", "cs"):
+            answer_cb(cq["id"])
+            if tipo == "ct":
+                cfg["crolli"]["attivo"] = not cfg["crolli"]["attivo"]
+                save_json(CONFIG_FILE, cfg)
+            vista = msg_strategie(cfg) if tipo == "cs" else cr_msg(cfg, st, pf_all)
+            edit(mid, *vista) if cq["message"].get("text") else send(*vista)
+        elif tipo == "cn":
+            answer_cb(cq["id"])
+            edit(mid, "🚫 Segnale ignorato. Non ho usato soldi.", _kb([[("📉 Crolli in apertura", "cr|")]]))
+        elif tipo == "cb":  # compra da un segnale di crollo: il titolo entra nella lista per seguirne stop e target
+            answer_cb(cq["id"])
+            sym = parti[1].split(":")[1]
+            if sym not in cfg["lista"]:
+                cfg["lista"][sym] = {"tipo": "azione", "sopra": None, "sotto": None, "tv": parti[1]}
+                save_json(CONFIG_FILE, cfg)
+            chiedi_compra(sym, float(parti[2]), cfg, st, pf_all, mid)
         elif tipo == "an":
             answer_cb(cq["id"])
             cmd_analisi("", cfg, st)
@@ -2625,7 +2792,7 @@ def main():
     log.info("Bot avviato")
     send(f"🟢 <b>Bot avviato</b> · versione {VERSIONE}\nUsa i pulsanti in basso 👇", MENU)
     threading.Thread(target=ricevitore, args=(st.get("offset", 0),), daemon=True).start()
-    ultimo = ultimo_fx = 0.0
+    ultimo = ultimo_fx = ultimo_cr = 0.0
     partenza = time.time()
     while True:
         elabora_coda(cfg, st, pf_all, attesa=2)
@@ -2635,6 +2802,12 @@ def main():
                 fx_controlla(cfg, st, pf_all)
             except Exception:
                 log.exception("forex")
+        if time.time() - ultimo_cr >= 60:
+            ultimo_cr = time.time()
+            try:
+                cr_controlla(cfg, st, pf_all)
+            except Exception:
+                log.exception("crolli")
         if time.time() - ultimo >= cfg["intervallo_minuti"] * 60:
             ultimo = time.time()
             try:
